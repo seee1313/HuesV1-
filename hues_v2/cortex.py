@@ -1,0 +1,361 @@
+"""Part 2: HuesV2 Cortex (GQA + DeepSeekMoE Aux-Loss-Free + Engram + Titans LTM)."""
+
+from dataclasses import dataclass
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import HuesV2Config
+from .engram import EngramMemory
+from .layers import GroupedQueryAttention, RMSNorm, SwiGLU
+from .titans import TitansLTM, TitansState
+
+
+@dataclass
+class CortexOutput:
+    logits: torch.Tensor
+    hidden: torch.Tensor
+    kv_caches: list | None = None
+    titans_states: dict[int, TitansState] | None = None
+    expert_loads: list[torch.Tensor] | None = None
+    router_entropy: float = 0.0
+
+
+class DeepSeekMoELayer(nn.Module):
+    """
+    Fine-grained Mixture-of-Experts with 1 always-active Shared Expert
+    and Aux-Loss-Free bias load balancing (DeepSeek-V3 style).
+    Supports Phase-3 Residual SVD Mitosis to add specialized experts on demand.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        shared_d_ff: int,
+        n_experts: int,
+        expert_d_ff: int,
+        top_k: int = 2,
+        bias_lr: float = 1e-3,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.shared_d_ff = shared_d_ff
+        self.n_experts = n_experts
+        self.expert_d_ff = expert_d_ff
+        self.top_k = top_k
+        self.bias_lr = bias_lr
+
+        self.shared_expert = SwiGLU(d_model, shared_d_ff)
+        self.experts = nn.ModuleList(
+            [SwiGLU(d_model, expert_d_ff) for _ in range(n_experts)]
+        )
+        self.router = nn.Linear(d_model, n_experts, bias=False)
+        nn.init.orthogonal_(self.router.weight)
+
+        self.register_buffer("expert_bias", torch.zeros(n_experts))
+        self.register_buffer(
+            "expert_load_ema", torch.full((n_experts,), 1.0 / max(1, n_experts))
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        update_balance_bias: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+        bsz, seq_len, dim = x.shape
+        x_flat = x.reshape(-1, dim)  # [N, D]
+        n_tokens = x_flat.shape[0]
+
+        shared_out = self.shared_expert(x_flat)
+
+        # Pure routing probabilities for weighting; biased scores ONLY for top-k choice
+        logits = self.router(x_flat).float()
+        raw_probs = F.softmax(logits, dim=-1)
+        biased_scores = raw_probs + self.expert_bias.unsqueeze(0)
+
+        k = min(self.top_k, self.n_experts)
+        _, top_idx = torch.topk(biased_scores, k=k, dim=-1)  # [N, k]
+
+        # Weight using unbiased scores
+        top_weights = raw_probs.gather(1, top_idx)
+        top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+
+        routed_out = torch.zeros_like(x_flat)
+        counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
+
+        # Dispatch only active experts (CPU-friendly sparse execution)
+        active_experts = torch.nonzero(counts > 0, as_tuple=False).flatten().tolist()
+        for exp_id in active_experts:
+            token_mask, rank_idx = torch.where(top_idx == exp_id)
+            if token_mask.numel() == 0:
+                continue
+            exp_in = x_flat[token_mask]
+            exp_out = self.experts[exp_id](exp_in)
+            w = top_weights[token_mask, rank_idx].unsqueeze(-1).to(exp_out.dtype)
+            routed_out.index_add_(0, token_mask, exp_out * w)
+
+        if update_balance_bias and n_tokens > 0:
+            self.update_load_balance_bias(counts)
+
+        # Normalized routing entropy (1.0 = uniform, 0.0 = collapsed to 1 expert)
+        load_dist = counts / counts.sum().clamp(min=1.0)
+        nz = load_dist[load_dist > 0]
+        entropy = float(-(nz * nz.log()).sum().item() / max(1e-6, math.log(self.n_experts)))
+
+        out = (shared_out + routed_out).view(bsz, seq_len, dim)
+        return out, counts, entropy
+
+    @torch.no_grad()
+    def update_load_balance_bias(self, counts: torch.Tensor) -> None:
+        total = counts.sum().clamp(min=1.0)
+        target = total / float(self.n_experts)
+        # Aux-loss-free update: nudge overloaded experts down, underloaded up
+        delta = torch.sign(target - counts) * self.bias_lr
+        self.expert_bias.add_(delta)
+        self.expert_bias.sub_(self.expert_bias.mean())
+        self.expert_bias.clamp_(-3.0, 3.0)
+
+        frac = counts / total
+        self.expert_load_ema.mul_(0.95).add_(0.05 * frac)
+
+    @torch.no_grad()
+    def grow_expert_from_residual(
+        self,
+        residual_samples: torch.Tensor | None = None,
+    ) -> int:
+        """
+        Phase-3 Residual SVD Mitosis:
+        Adds 1 new fine-grained expert initialized from SVD principal directions of
+        residual error samples (or orthogonal complement to existing router weights),
+        without scrambling existing experts.
+        """
+        device = self.router.weight.device
+        dtype = self.router.weight.dtype
+        new_exp = SwiGLU(self.d_model, self.expert_d_ff).to(device=device, dtype=dtype)
+
+        if residual_samples is not None and residual_samples.numel() >= self.d_model:
+            mat = residual_samples.detach().float().reshape(-1, self.d_model)
+            mat = mat - mat.mean(dim=0, keepdim=True)
+            _, _, vh = torch.linalg.svd(mat, full_matrices=False)
+            # Use top residual directions for router & expert projection
+            r_dir = F.normalize(vh[0:1], dim=-1)
+            k_basis = min(self.expert_d_ff, vh.shape[0])
+            new_exp.w_gate.weight[:k_basis].copy_(vh[:k_basis].to(dtype) * 0.05)
+            new_exp.w_up.weight[:k_basis].copy_(vh[:k_basis].to(dtype) * 0.05)
+            new_exp.w_down.weight[:, :k_basis].copy_(vh[:k_basis].t().to(dtype) * 0.03)
+        else:
+            # Find direction most orthogonal to current router rows
+            w_norm = F.normalize(self.router.weight.float(), dim=-1)
+            cand = F.normalize(torch.randn(8, self.d_model, device=device), dim=-1)
+            sim = (cand @ w_norm.t()).abs().max(dim=-1).values
+            best_idx = int(torch.argmin(sim).item())
+            r_dir = cand[best_idx : best_idx + 1]
+
+        self.experts.append(new_exp)
+        old_n = self.n_experts
+        self.n_experts = old_n + 1
+
+        new_router = nn.Linear(self.d_model, self.n_experts, bias=False).to(
+            device=device, dtype=dtype
+        )
+        new_router.weight[:old_n].copy_(self.router.weight)
+        new_router.weight[old_n:].copy_(r_dir.to(dtype))
+        self.router = new_router
+
+        new_bias = torch.zeros(self.n_experts, device=device, dtype=self.expert_bias.dtype)
+        new_bias[:old_n].copy_(self.expert_bias)
+        self.expert_bias = new_bias
+
+        new_ema = torch.full(
+            (self.n_experts,),
+            1.0 / self.n_experts,
+            device=device,
+            dtype=self.expert_load_ema.dtype,
+        )
+        new_ema[:old_n].copy_(self.expert_load_ema)
+        self.expert_load_ema = new_ema
+        return self.n_experts
+
+
+class HuesV2CortexLayer(nn.Module):
+    def __init__(self, cfg: HuesV2Config, layer_idx: int) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.attn_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
+        self.attn = GroupedQueryAttention(
+            dim=cfg.d_cortex,
+            n_heads=cfg.cortex_heads,
+            n_kv_heads=cfg.cortex_kv_heads,
+            max_seq_len=cfg.max_seq_len,
+            rope_theta=cfg.rope_theta,
+        )
+
+        self.engram = (
+            EngramMemory(
+                d_model=cfg.d_cortex,
+                num_slots=cfg.engram_slots,
+                d_engram=cfg.engram_dim,
+                conv_kernel=cfg.engram_conv_kernel,
+                norm_eps=cfg.norm_eps,
+                seed_offset=layer_idx,
+            )
+            if layer_idx in cfg.engram_layers
+            else None
+        )
+
+        self.titans = (
+            TitansLTM(
+                d_model=cfg.d_cortex,
+                d_mem=cfg.titans_dim,
+                d_ff=cfg.titans_ff,
+                base_lr=cfg.titans_base_lr,
+                norm_eps=cfg.norm_eps,
+            )
+            if layer_idx in cfg.titans_layers
+            else None
+        )
+
+        self.moe_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
+        self.moe = DeepSeekMoELayer(
+            d_model=cfg.d_cortex,
+            shared_d_ff=cfg.cortex_shared_d_ff,
+            n_experts=cfg.cortex_n_experts,
+            expert_d_ff=cfg.cortex_expert_d_ff,
+            top_k=cfg.cortex_top_k,
+            bias_lr=cfg.moe_bias_lr,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_ids: torch.Tensor | None = None,
+        prev_tokens: torch.Tensor | None = None,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+        key_padding_mask: torch.Tensor | None = None,
+        titans_state: TitansState | None = None,
+        update_titans: bool = False,
+        update_moe_bias: bool = False,
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        TitansState | None,
+        torch.Tensor,
+        float,
+    ]:
+        attn_out, next_kv = self.attn(
+            self.attn_norm(x),
+            past_kv=past_kv,
+            use_cache=use_cache,
+            key_padding_mask=key_padding_mask,
+        )
+        x = x + attn_out
+
+        if self.engram is not None and token_ids is not None:
+            x = x + self.engram(x, token_ids=token_ids, prev_tokens=prev_tokens)
+
+        next_titans = titans_state
+        if self.titans is not None:
+            mem_out, next_titans = self.titans(
+                x, state=titans_state, update_memory=update_titans
+            )
+            x = x + mem_out
+
+        moe_out, counts, entropy = self.moe(
+            self.moe_norm(x), update_balance_bias=update_moe_bias
+        )
+        x = x + moe_out
+        return x, next_kv, next_titans, counts, entropy
+
+
+class HuesV2Cortex(nn.Module):
+    """
+    Large sparse Cortex (~463.6M in 500M preset):
+    12 layers of GQA + DeepSeekMoE + O(1) Engram memory + Titans Neural LTM.
+    """
+
+    def __init__(self, cfg: HuesV2Config) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.in_proj = (
+            nn.Identity()
+            if cfg.d_emb == cfg.d_cortex
+            else nn.Linear(cfg.d_emb, cfg.d_cortex, bias=False)
+        )
+        self.bridge_gate = nn.Parameter(torch.tensor(-0.5))
+
+        self.layers = nn.ModuleList(
+            [HuesV2CortexLayer(cfg, idx) for idx in range(cfg.cortex_layers)]
+        )
+        self.out_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
+        self.cortex_to_emb = (
+            nn.Identity()
+            if cfg.d_cortex == cfg.d_emb
+            else nn.Linear(cfg.d_cortex, cfg.d_emb, bias=False)
+        )
+
+    def init_titans_states(self) -> dict[int, TitansState]:
+        states: dict[int, TitansState] = {}
+        for idx, layer in enumerate(self.layers):
+            if layer.titans is not None:
+                states[idx] = layer.titans.init_state()
+        return states
+
+    def forward(
+        self,
+        token_embeds: torch.Tensor,
+        embed_weight: torch.Tensor,
+        bridge: torch.Tensor | None = None,
+        token_ids: torch.Tensor | None = None,
+        prev_tokens: torch.Tensor | None = None,
+        past_kvs: list | None = None,
+        use_cache: bool = False,
+        key_padding_mask: torch.Tensor | None = None,
+        titans_states: dict[int, TitansState] | None = None,
+        update_titans: bool = False,
+        update_moe_bias: bool = False,
+    ) -> CortexOutput:
+        x = self.in_proj(token_embeds)
+        if bridge is not None:
+            g = torch.sigmoid(self.bridge_gate)
+            x = x + g * bridge
+
+        next_kvs = [] if use_cache else None
+        next_titans: dict[int, TitansState] = {}
+        loads: list[torch.Tensor] = []
+        entropies: list[float] = []
+
+        for idx, layer in enumerate(self.layers):
+            pkv = past_kvs[idx] if past_kvs is not None else None
+            t_state = titans_states.get(idx) if titans_states is not None else None
+            x, nkv, nt_state, counts, ent = layer(
+                x,
+                token_ids=token_ids,
+                prev_tokens=prev_tokens,
+                past_kv=pkv,
+                use_cache=use_cache,
+                key_padding_mask=key_padding_mask,
+                titans_state=t_state,
+                update_titans=update_titans,
+                update_moe_bias=update_moe_bias,
+            )
+            if use_cache and next_kvs is not None:
+                next_kvs.append(nkv)
+            if nt_state is not None:
+                next_titans[idx] = nt_state
+            loads.append(counts)
+            entropies.append(ent)
+
+        normed = self.out_norm(x)
+        logits = F.linear(self.cortex_to_emb(normed), embed_weight)
+        mean_entropy = sum(entropies) / max(1, len(entropies))
+
+        return CortexOutput(
+            logits=logits,
+            hidden=x,
+            kv_caches=next_kvs,
+            titans_states=next_titans or None,
+            expert_loads=loads,
+            router_entropy=mean_entropy,
+        )

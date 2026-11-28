@@ -39,10 +39,29 @@ python HuesV1Pro.py
 
 ```bash
 python -m unittest discover -s tests -v
-python -m py_compile HuesV1Pro.py
+python -m py_compile HuesV1Pro.py hues_v2/*.py tests/*.py
 ```
 
 Тесты модели требуют установленного PyTorch.
+
+## HuesV2 (следующее поколение, в разработке)
+
+Проектная спецификация новой архитектуры (~508M параметров под CPU/16 ГБ DDR4) описана в [`ARCHITECTURE_V2.md`](ARCHITECTURE_V2.md), а каркас V2.0 находится в пакете `hues_v2/`:
+
+- `hues_v2/tokenizer.py` — lossless Byte-level BPE (`32k`, без `<unk>`);
+- `hues_v2/stem.py` — Ствол мозга (`Prelude + Recurrent Core (MoR) + Coda + Coconut CoT + MTP + Bridge`);
+- `hues_v2/cortex.py` — Большая Кора (`GQA + DeepSeekMoE` с Aux-Loss-Free балансировкой + `Residual SVD` ростом);
+- `hues_v2/engram.py` и `hues_v2/titans.py` — условная память O(1) (*Engram*) и онлайн-нейропамять по удивлению (*Titans LTM*);
+- `hues_v2/apollo.py` и `hues_v2/sleep.py` — экономный оптимизатор *APOLLO* и 3-фазный сон с *Replay*, дедупликацией в SQLite/`zlib` и *Eval-гейтом* с откатом;
+- `hues_v2/data_huesos.py` — фильтрация и структурная нарезка корпуса `HuesOS` без `third_party/` и табличного шума.
+
+Быстрые команды:
+
+```bash
+python -m hues_v2 budget --preset 500m
+python -m hues_v2 smoke
+python -m hues_v2 prepare-huesos /path/to/HuesOS --out huesos_corpus.jsonl
+```
 
 ## Безопасность и сохранения
 

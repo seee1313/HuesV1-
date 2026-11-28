@@ -1,0 +1,161 @@
+"""Configuration presets and validation for HuesV2."""
+
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class HuesV2Config:
+    # Tokenizer & shared factorized embedding
+    vocab_size: int = 32768
+    d_emb: int = 512
+    max_seq_len: int = 2048
+
+    # Part 1: Brainstem (compact recurrent planner)
+    d_stem: int = 512
+    stem_heads: int = 8
+    stem_kv_heads: int = 2
+    stem_d_ff: int = 1536
+    stem_prelude_layers: int = 2
+    stem_core_layers: int = 4
+    stem_coda_layers: int = 2
+    stem_max_loops: int = 4
+    stem_bptt_loops: int = 2
+    stem_mtp_steps: int = 2
+    latent_cot_steps: int = 4
+    mor_exit_threshold: float = 0.85
+
+    # Part 2: Cortex (sparse MoE + Engram + Titans LTM)
+    d_cortex: int = 768
+    cortex_layers: int = 12
+    cortex_heads: int = 12
+    cortex_kv_heads: int = 2
+    cortex_shared_d_ff: int = 1024
+    cortex_n_experts: int = 22
+    cortex_expert_d_ff: int = 512
+    cortex_top_k: int = 2
+    moe_bias_lr: float = 1e-3
+
+    # Conditional Memory (Engram)
+    engram_layers: tuple[int, ...] = (2, 7)
+    engram_slots: int = 98304
+    engram_dim: int = 256
+    engram_conv_kernel: int = 4
+
+    # Test-Time Neural Memory (Titans LTM)
+    titans_layers: tuple[int, ...] = (4, 9)
+    titans_dim: int = 512
+    titans_ff: int = 1024
+    titans_base_lr: float = 0.05
+    titans_momentum: float = 0.75
+    titans_forget: float = 0.02
+
+    # Numerics
+    rope_theta: float = 10000.0
+    norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        self.engram_layers = tuple(self.engram_layers)
+        self.titans_layers = tuple(self.titans_layers)
+
+        if self.vocab_size < 256:
+            raise ValueError("vocab_size must be >= 256 for byte-level BPE")
+        if self.d_stem % self.stem_heads != 0:
+            raise ValueError("d_stem must be divisible by stem_heads")
+        if self.stem_heads % self.stem_kv_heads != 0:
+            raise ValueError("stem_heads must be divisible by stem_kv_heads")
+        if self.d_cortex % self.cortex_heads != 0:
+            raise ValueError("d_cortex must be divisible by cortex_heads")
+        if self.cortex_heads % self.cortex_kv_heads != 0:
+            raise ValueError("cortex_heads must be divisible by cortex_kv_heads")
+        if self.cortex_top_k < 1 or self.cortex_top_k > self.cortex_n_experts:
+            raise ValueError("cortex_top_k must satisfy 1 <= top_k <= cortex_n_experts")
+        if self.stem_max_loops < 1:
+            raise ValueError("stem_max_loops must be >= 1")
+        for idx in self.engram_layers:
+            if not 0 <= idx < self.cortex_layers:
+                raise ValueError(f"engram layer index {idx} out of range")
+        for idx in self.titans_layers:
+            if not 0 <= idx < self.cortex_layers:
+                raise ValueError(f"titans layer index {idx} out of range")
+
+    @classmethod
+    def prototype_500m(cls) -> "HuesV2Config":
+        """Target ~508M architecture for Ryzen 5 7430U + 16GB DDR4."""
+        return cls()
+
+    @classmethod
+    def scale_1b(cls) -> "HuesV2Config":
+        """Scaled ~1.3B configuration keeping active compute bounded."""
+        return cls(
+            d_cortex=896,
+            cortex_layers=16,
+            cortex_heads=14,
+            cortex_kv_heads=2,
+            cortex_shared_d_ff=1280,
+            cortex_n_experts=48,
+            cortex_expert_d_ff=512,
+            engram_layers=(3, 8, 13),
+            engram_slots=163840,
+            engram_dim=256,
+            titans_layers=(5, 11),
+        )
+
+    @classmethod
+    def tiny_debug(cls) -> "HuesV2Config":
+        """Fast ~2M-4M configuration for unit tests and local CPU smoke runs."""
+        return cls(
+            vocab_size=512,
+            d_emb=64,
+            max_seq_len=128,
+            d_stem=64,
+            stem_heads=4,
+            stem_kv_heads=2,
+            stem_d_ff=128,
+            stem_prelude_layers=1,
+            stem_core_layers=2,
+            stem_coda_layers=1,
+            stem_max_loops=3,
+            stem_bptt_loops=2,
+            stem_mtp_steps=2,
+            latent_cot_steps=2,
+            d_cortex=96,
+            cortex_layers=3,
+            cortex_heads=4,
+            cortex_kv_heads=2,
+            cortex_shared_d_ff=128,
+            cortex_n_experts=6,
+            cortex_expert_d_ff=96,
+            cortex_top_k=2,
+            engram_layers=(1,),
+            engram_slots=512,
+            engram_dim=32,
+            engram_conv_kernel=3,
+            titans_layers=(2,),
+            titans_dim=48,
+            titans_ff=96,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["engram_layers"] = list(self.engram_layers)
+        data["titans_layers"] = list(self.titans_layers)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HuesV2Config":
+        clean = dict(data)
+        if "engram_layers" in clean:
+            clean["engram_layers"] = tuple(clean["engram_layers"])
+        if "titans_layers" in clean:
+            clean["titans_layers"] = tuple(clean["titans_layers"])
+        return cls(**clean)
+
+    def save_json(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> "HuesV2Config":
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
