@@ -1,10 +1,11 @@
 """Lossless byte-level BPE tokenizer for Russian, English, and source code."""
 
-from collections import Counter
+from collections import Counter, defaultdict
+import heapq
 import json
 from pathlib import Path
 import re
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 SPECIAL_TOKENS = [
@@ -49,6 +50,7 @@ class ByteBPETokenizer:
 
     def __init__(self, special_tokens: list[str] | None = None) -> None:
         self.special_tokens = list(special_tokens or SPECIAL_TOKENS)
+        self._special_set = set(self.special_tokens)
         self.byte_encoder = _bytes_to_unicode()
         self.byte_decoder = {v: k for k, v in self.byte_encoder.items()}
 
@@ -97,6 +99,11 @@ class ByteBPETokenizer:
     def think_end_id(self) -> int:
         return self.token_to_id["</think>"]
 
+    def _word_to_byte_ids(self, piece: str) -> tuple[int, ...]:
+        offset = len(self.special_tokens)
+        # Note: _init_base_vocab inserts byte 0..255 sequentially starting at len(special_tokens)
+        return tuple(offset + b for b in piece.encode("utf-8"))
+
     def _word_to_byte_symbols(self, piece: str) -> tuple[str, ...]:
         return tuple(self.byte_encoder[b] for b in piece.encode("utf-8"))
 
@@ -105,8 +112,11 @@ class ByteBPETokenizer:
         texts: Iterable[str],
         vocab_size: int = 32768,
         min_frequency: int = 2,
+        progress_fn: Callable[[int, int, int], None] | None = None,
     ) -> None:
-        """Train BPE merge rules from raw text chunks up to vocab_size."""
+        """
+        Train BPE merge rules using incremental inverted indexing + lazy max-heap (O(N log P)).
+        """
         min_vocab = len(self.special_tokens) + 256
         if vocab_size < min_vocab:
             raise ValueError(f"vocab_size must be >= {min_vocab}")
@@ -116,63 +126,117 @@ class ByteBPETokenizer:
         self.bpe_ranks = {}
         self._bpe_cache.clear()
 
-        word_freq: Counter[tuple[str, ...]] = Counter()
+        word_freq: Counter[tuple[int, ...]] = Counter()
         for text in texts:
             for seg in _SPECIAL_RE.split(text):
-                if not seg or seg in self.token_to_id:
+                if not seg or seg in self._special_set:
                     continue
                 for piece in _PRETOKEN_RE.findall(seg):
-                    word_freq[self._word_to_byte_symbols(piece)] += 1
+                    word_freq[self._word_to_byte_ids(piece)] += 1
 
         if not word_freq:
             return
 
-        vocab_words: dict[tuple[str, ...], int] = dict(word_freq)
+        # Indexed integer representation of unique words + frequencies
+        word_seqs: list[list[int]] = [list(w) for w in word_freq.keys()]
+        word_freqs: list[int] = list(word_freq.values())
+
+        pair_counts: dict[tuple[int, int], int] = defaultdict(int)
+        pair_to_words: dict[tuple[int, int], set[int]] = defaultdict(set)
+
+        for w_idx, (seq, freq) in enumerate(zip(word_seqs, word_freqs)):
+            if len(seq) < 2:
+                continue
+            for i in range(len(seq) - 1):
+                pair = (seq[i], seq[i + 1])
+                pair_counts[pair] += freq
+                pair_to_words[pair].add(w_idx)
+
+        heap: list[tuple[int, tuple[int, int]]] = [
+            (-cnt, pair) for pair, cnt in pair_counts.items() if cnt >= min_frequency
+        ]
+        heapq.heapify(heap)
+
         target_merges = vocab_size - len(self.token_to_id)
-
         for rank in range(target_merges):
-            pair_counts: Counter[tuple[str, str]] = Counter()
-            for word, freq in vocab_words.items():
-                if len(word) < 2:
-                    continue
-                for i in range(len(word) - 1):
-                    pair_counts[(word[i], word[i + 1])] += freq
+            best_pair = None
+            best_freq = 0
+            while heap:
+                neg_cnt, cand = heapq.heappop(heap)
+                cur_cnt = pair_counts.get(cand, 0)
+                if cur_cnt == -neg_cnt and cur_cnt >= min_frequency:
+                    best_pair = cand
+                    best_freq = cur_cnt
+                    break
 
-            if not pair_counts:
+            if best_pair is None:
                 break
 
-            best_pair, best_freq = pair_counts.most_common(1)[0]
-            if best_freq < min_frequency:
-                break
+            id_a, id_b = best_pair
+            tok_a = self.id_to_token[id_a]
+            tok_b = self.id_to_token[id_b]
+            merged_tok = tok_a + tok_b
 
-            merged_tok = best_pair[0] + best_pair[1]
-            self.merges.append(best_pair)
-            self.bpe_ranks[best_pair] = rank
-            if merged_tok not in self.token_to_id:
-                new_id = len(self.token_to_id)
-                self.token_to_id[merged_tok] = new_id
-                self.id_to_token[new_id] = merged_tok
+            self.merges.append((tok_a, tok_b))
+            self.bpe_ranks[(tok_a, tok_b)] = rank
 
-            # Apply merge to active vocabulary words
-            a, b = best_pair
-            updated_words: dict[tuple[str, ...], int] = {}
-            for word, freq in vocab_words.items():
-                if len(word) < 2 or a not in word:
-                    updated_words[word] = updated_words.get(word, 0) + freq
+            if merged_tok in self.token_to_id:
+                merged_id = self.token_to_id[merged_tok]
+            else:
+                merged_id = len(self.token_to_id)
+                self.token_to_id[merged_tok] = merged_id
+                self.id_to_token[merged_id] = merged_tok
+
+            affected_words = list(pair_to_words.get(best_pair, ()))
+            touched_pairs: set[tuple[int, int]] = set()
+
+            for w_idx in affected_words:
+                seq = word_seqs[w_idx]
+                n = len(seq)
+                if n < 2:
                     continue
-                new_word: list[str] = []
+                freq = word_freqs[w_idx]
+
+                # Remove old adjacent pairs for this word
+                for i in range(n - 1):
+                    p = (seq[i], seq[i + 1])
+                    pair_counts[p] -= freq
+                    s = pair_to_words.get(p)
+                    if s is not None:
+                        s.discard(w_idx)
+                    touched_pairs.add(p)
+
+                # Merge occurrences of (id_a, id_b) -> merged_id
+                new_seq: list[int] = []
                 i = 0
-                n = len(word)
                 while i < n:
-                    if i < n - 1 and word[i] == a and word[i + 1] == b:
-                        new_word.append(merged_tok)
+                    if i < n - 1 and seq[i] == id_a and seq[i + 1] == id_b:
+                        new_seq.append(merged_id)
                         i += 2
                     else:
-                        new_word.append(word[i])
+                        new_seq.append(seq[i])
                         i += 1
-                key = tuple(new_word)
-                updated_words[key] = updated_words.get(key, 0) + freq
-            vocab_words = updated_words
+                word_seqs[w_idx] = new_seq
+
+                # Register new adjacent pairs for this word
+                for i in range(len(new_seq) - 1):
+                    p = (new_seq[i], new_seq[i + 1])
+                    pair_counts[p] += freq
+                    pair_to_words[p].add(w_idx)
+                    touched_pairs.add(p)
+
+            for p in touched_pairs:
+                cnt = pair_counts.get(p, 0)
+                if cnt <= 0:
+                    pair_counts.pop(p, None)
+                    pair_to_words.pop(p, None)
+                elif cnt >= min_frequency:
+                    heapq.heappush(heap, (-cnt, p))
+
+            if progress_fn is not None and (
+                (rank + 1) % 1000 == 0 or rank + 1 == target_merges
+            ):
+                progress_fn(rank + 1, target_merges, best_freq)
 
     def _bpe(self, piece: str) -> tuple[str, ...]:
         cached = self._bpe_cache.get(piece)
@@ -181,7 +245,8 @@ class ByteBPETokenizer:
 
         word = self._word_to_byte_symbols(piece)
         if len(word) < 2 or not self.bpe_ranks:
-            self._bpe_cache[piece] = word
+            if len(self._bpe_cache) < 131072:
+                self._bpe_cache[piece] = word
             return word
 
         while len(word) >= 2:
@@ -209,7 +274,7 @@ class ByteBPETokenizer:
                     i += 1
             word = tuple(new_word)
 
-        if len(self._bpe_cache) < 65536:
+        if len(self._bpe_cache) < 131072:
             self._bpe_cache[piece] = word
         return word
 
@@ -220,11 +285,10 @@ class ByteBPETokenizer:
         add_eos: bool = False,
     ) -> list[int]:
         ids: list[int] = [self.bos_id] if add_bos else []
-        special_set = set(self.special_tokens)
         for seg in _SPECIAL_RE.split(text):
             if not seg:
                 continue
-            if seg in special_set:
+            if seg in self._special_set:
                 ids.append(self.token_to_id[seg])
                 continue
             for piece in _PRETOKEN_RE.findall(seg):
@@ -235,7 +299,6 @@ class ByteBPETokenizer:
         return ids
 
     def decode(self, ids: Iterable[int], skip_special: bool = True) -> str:
-        special_set = set(self.special_tokens)
         byte_buf = bytearray()
         chunks: list[str] = []
 
@@ -243,7 +306,7 @@ class ByteBPETokenizer:
             tok = self.id_to_token.get(int(idx))
             if tok is None:
                 continue
-            if tok in special_set:
+            if tok in self._special_set:
                 if not skip_special:
                     if byte_buf:
                         chunks.append(byte_buf.decode("utf-8", errors="replace"))
