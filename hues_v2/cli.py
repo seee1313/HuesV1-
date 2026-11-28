@@ -172,10 +172,18 @@ def cmd_train_tok(corpus_path: str, out_path: str, vocab_size: int, min_freq: in
             else:
                 texts.append(raw)
 
+    print(f"Training ByteBPETokenizer (target_vocab={vocab_size}) on {len(texts)} docs...", flush=True)
     tok = ByteBPETokenizer()
-    tok.train(texts, vocab_size=vocab_size, min_frequency=min_freq)
+    tok.train(
+        texts,
+        vocab_size=vocab_size,
+        min_frequency=min_freq,
+        progress_fn=lambda done, total, freq: print(
+            f"  [train-tok] merges {done}/{total} (top_freq={freq})", flush=True
+        ),
+    )
     tok.save(out_path)
-    print(f"Trained ByteBPETokenizer (vocab={tok.vocab_size}) on {len(texts)} docs -> {out_path}")
+    print(f"Trained ByteBPETokenizer (vocab={tok.vocab_size}) on {len(texts)} docs -> {out_path}", flush=True)
 
 
 def cmd_train(args: argparse.Namespace) -> None:
@@ -186,29 +194,30 @@ def cmd_train(args: argparse.Namespace) -> None:
     if tok_path.exists():
         tok = ByteBPETokenizer.load(tok_path)
         if tok.vocab_size != cfg.vocab_size:
-            print(f"Adjusting cfg.vocab_size {cfg.vocab_size} -> {tok.vocab_size} to match {tok_path}")
+            print(f"Adjusting cfg.vocab_size {cfg.vocab_size} -> {tok.vocab_size} to match {tok_path}", flush=True)
             cfg.vocab_size = tok.vocab_size
     else:
         tok = ByteBPETokenizer()
         raw_lines = Path(args.corpus).read_text(encoding="utf-8", errors="ignore").splitlines()
         tok.train(raw_lines[:2000], vocab_size=cfg.vocab_size, min_frequency=1)
         tok.save(tok_path)
-        print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}")
+        print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}", flush=True)
 
     if args.resume and Path(args.resume).exists():
         model, meta = HuesV2Model.load_checkpoint(args.resume)
-        print(f"Resumed checkpoint {args.resume} (meta={meta})")
+        print(f"Resumed checkpoint {args.resume} (meta={meta})", flush=True)
     else:
         model = HuesV2Model(cfg)
-        print(f"Initialized HuesV2 ({args.preset}: {model.parameter_report()['total']:,} params)")
+        print(f"Initialized HuesV2 ({args.preset}: {model.parameter_report()['total']:,} params)", flush=True)
 
+    print(f"Tokenizing corpus {args.corpus}...", flush=True)
     samples = load_training_samples(
         args.corpus,
         tokenizer=tok,
         num_tags=cfg.num_tags,
         seq_len=args.seq_len,
     )
-    print(f"Loaded {len(samples)} training chunks (seq_len<={args.seq_len})")
+    print(f"Loaded {len(samples)} training chunks (seq_len<={args.seq_len})", flush=True)
 
     tcfg = TrainConfig(
         max_steps=args.steps,
@@ -221,6 +230,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         use_bfloat16=args.bf16,
         eval_interval=args.eval_interval,
         save_interval=args.save_interval,
+        log_interval=args.log_interval,
     )
     trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
 
@@ -231,12 +241,13 @@ def cmd_train(args: argparse.Namespace) -> None:
         )
         if "val_ppl" in rec:
             msg += f" | val_loss={rec['val_loss']:.3f} val_ppl={rec['val_ppl']:.2f}"
-        print(msg)
+        print(msg, flush=True)
 
     summary = trainer.train(samples, checkpoint_path=args.out, log_fn=_log)
     print(
         f"Training done: {summary['steps']} steps | {summary['tokens_per_sec']:.1f} tok/s | "
-        f"loss {summary['initial_loss']:.3f} -> {summary['final_loss']:.3f} | saved -> {args.out}"
+        f"loss {summary['initial_loss']:.3f} -> {summary['final_loss']:.3f} | saved -> {args.out}",
+        flush=True,
     )
 
 
@@ -276,6 +287,7 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--bf16", action="store_true")
     p_train.add_argument("--eval-interval", type=int, default=25)
     p_train.add_argument("--save-interval", type=int, default=50)
+    p_train.add_argument("--log-interval", type=int, default=5)
 
     p_chat = sub.add_parser("chat", help="Launch interactive HuesV2 chat with sleep consolidation")
     p_chat.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")

@@ -65,9 +65,11 @@ python -m hues_v2 budget --preset 500m
 python -m hues_v2 smoke
 python -m hues_v2 prepare-huesos /path/to/HuesOS --out huesos_corpus.jsonl
 python -m hues_v2 train-tok huesos_corpus.jsonl --out hues_v2_tokenizer.json --vocab-size 8192
-python -m hues_v2 train huesos_corpus.jsonl --preset small --tok hues_v2_tokenizer.json --out hues_v2_small.pt --steps 200 --bf16
+python -m hues_v2 train huesos_corpus.jsonl --preset small --tok hues_v2_tokenizer.json --out hues_v2_small.pt --steps 200
 python -m hues_v2 chat --preset small --ckpt hues_v2_small.pt --tok hues_v2_tokenizer.json
 ```
+
+> На CPU без AVX-512 BF16 (включая Ryzen 5 7430U / Zen 3) обучение пресета `small` в `FP32` (без `--bf16`) работает ~в 2 раза быстрее и помещается в ~200 МБ RAM; флаг `--bf16` нужен только для экономии RAM на крупной модели (`500m`).
 
 ## Безопасность и сохранения
 

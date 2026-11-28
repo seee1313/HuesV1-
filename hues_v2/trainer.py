@@ -31,6 +31,7 @@ class TrainConfig:
     use_bfloat16: bool = False
     eval_interval: int = 25
     save_interval: int = 50
+    log_interval: int = 5
     val_fraction: float = 0.1
     seed: int = 42
 
@@ -213,6 +214,17 @@ class HuesV2Trainer:
         initial_val_loss, initial_val_ppl = (
             self.evaluate(val_data) if val_data else (None, None)
         )
+        if log_fn is not None and initial_val_loss is not None:
+            log_fn(
+                {
+                    "step": 0,
+                    "loss": initial_val_loss,
+                    "cortex_loss": initial_val_loss,
+                    "router_entropy": 0.0,
+                    "val_loss": initial_val_loss,
+                    "val_ppl": initial_val_ppl,
+                }
+            )
 
         self.model.train()
         history: list[dict] = []
@@ -288,7 +300,12 @@ class HuesV2Trainer:
                     rec["val_ppl"] = val_ppl
 
                 history.append(rec)
-                if log_fn is not None and (step == 0 or "val_loss" in rec or (step + 1) % 10 == 0):
+                log_iv = max(1, self.cfg.log_interval)
+                if log_fn is not None and (
+                    step == 0
+                    or "val_loss" in rec
+                    or (step + 1) % log_iv == 0
+                ):
                     log_fn(rec)
 
                 if (
