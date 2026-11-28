@@ -65,7 +65,7 @@ python -m hues_v2 budget --preset 500m
 python -m hues_v2 smoke
 python -m hues_v2 prepare-huesos /path/to/HuesOS --out huesos_corpus.jsonl
 python -m hues_v2 train-tok huesos_corpus.jsonl --out hues_v2_tokenizer.json --vocab-size 8192
-python -m hues_v2 train huesos_corpus.jsonl --preset small --tok hues_v2_tokenizer.json --out hues_v2_small.pt --steps 200
+python -m hues_v2 train huesos_corpus.jsonl --preset small --tok hues_v2_tokenizer.json --out hues_v2_small.pt --steps 600 --batch-size 4 --lr 6e-4
 python -m hues_v2 chat --preset small --ckpt hues_v2_small.pt --tok hues_v2_tokenizer.json
 ```
 

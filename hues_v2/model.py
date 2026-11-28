@@ -199,6 +199,8 @@ class HuesV2Model(nn.Module):
         max_new_tokens: int = 64,
         temperature: float = 0.0,
         top_k: int = 40,
+        repetition_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
         eos_id: int | None = 2,
         latent_steps: int | None = None,
         speculative: bool = True,
@@ -226,11 +228,21 @@ class HuesV2Model(nn.Module):
             kv_caches = prefill_out.kv_caches
             tag_prior = analysis["tag_probs"]  # [1, 1, num_tags]
             last_hidden = prefill_out.hidden[:, -1:, :]
+            token_counts: dict[int, int] = {}
+            for t in prompt_ids[0, -64:].tolist():
+                tid = int(t)
+                token_counts[tid] = token_counts.get(tid, 0) + 1
             first_tok = self._sample_from_logits(
-                prefill_out.logits[:, -1, :], temperature=temperature, top_k=top_k
+                prefill_out.logits[:, -1, :],
+                temperature=temperature,
+                top_k=top_k,
+                token_counts=token_counts,
+                repetition_penalty=repetition_penalty,
+                frequency_penalty=frequency_penalty,
             )
 
             generated: list[int] = [first_tok]
+            token_counts[first_tok] = token_counts.get(first_tok, 0) + 1
             all_tokens = torch.cat(
                 (prompt_ids, torch.tensor([[first_tok]], device=prompt_ids.device)), dim=1
             )
@@ -271,8 +283,12 @@ class HuesV2Model(nn.Module):
                         step_out.logits[:, -1, :],
                         temperature=temperature,
                         top_k=top_k,
+                        token_counts=token_counts,
+                        repetition_penalty=repetition_penalty,
+                        frequency_penalty=frequency_penalty,
                     )
                     generated.append(nxt)
+                    token_counts[nxt] = token_counts.get(nxt, 0) + 1
                     all_tokens = torch.cat(
                         (all_tokens, torch.tensor([[nxt]], device=prompt_ids.device)),
                         dim=1,
@@ -287,6 +303,9 @@ class HuesV2Model(nn.Module):
                         self.embed(cur_tok),
                         self.embed.weight,
                         n_draft=k_draft,
+                        token_counts=token_counts,
+                        repetition_penalty=repetition_penalty,
+                        frequency_penalty=frequency_penalty,
                     )
                     spec_drafted += len(drafted)
 
@@ -314,8 +333,15 @@ class HuesV2Model(nn.Module):
                     accepted: list[int] = []
                     hit_eos = False
                     for i, d_tok in enumerate(drafted):
-                        c_tok = int(torch.argmax(verify_out.logits[:, i, :], dim=-1).item())
+                        c_logits = self._apply_penalties(
+                            verify_out.logits[:, i, :],
+                            token_counts=token_counts,
+                            repetition_penalty=repetition_penalty,
+                            frequency_penalty=frequency_penalty,
+                        )
+                        c_tok = int(torch.argmax(c_logits, dim=-1).item())
                         accepted.append(c_tok)
+                        token_counts[c_tok] = token_counts.get(c_tok, 0) + 1
                         if c_tok == d_tok:
                             spec_accepted += 1
                         if eos_id is not None and c_tok == eos_id:
@@ -325,10 +351,15 @@ class HuesV2Model(nn.Module):
                             break
                     else:
                         if len(generated) + len(accepted) < max_new_tokens:
-                            bonus = int(
-                                torch.argmax(verify_out.logits[:, len(drafted), :], dim=-1).item()
+                            b_logits = self._apply_penalties(
+                                verify_out.logits[:, len(drafted), :],
+                                token_counts=token_counts,
+                                repetition_penalty=repetition_penalty,
+                                frequency_penalty=frequency_penalty,
                             )
+                            bonus = int(torch.argmax(b_logits, dim=-1).item())
                             accepted.append(bonus)
+                            token_counts[bonus] = token_counts.get(bonus, 0) + 1
                             if eos_id is not None and bonus == eos_id:
                                 hit_eos = True
 
@@ -360,9 +391,44 @@ class HuesV2Model(nn.Module):
                 self.train()
 
     @staticmethod
+    def _apply_penalties(
+        logits: torch.Tensor,
+        token_counts: dict[int, int] | None,
+        repetition_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
+    ) -> torch.Tensor:
+        if not token_counts or (repetition_penalty == 1.0 and frequency_penalty == 0.0):
+            return logits
+        items = sorted(token_counts.items())
+        out = logits.clone()
+        idx_t = torch.tensor([k for k, _ in items], dtype=torch.long, device=logits.device)
+        if repetition_penalty != 1.0:
+            vals = out[:, idx_t]
+            out[:, idx_t] = torch.where(
+                vals > 0, vals / repetition_penalty, vals * repetition_penalty
+            )
+        if frequency_penalty != 0.0:
+            cnt_t = torch.tensor(
+                [v for _, v in items], dtype=logits.dtype, device=logits.device
+            ).unsqueeze(0)
+            out[:, idx_t] = out[:, idx_t] - frequency_penalty * cnt_t
+        return out
+
+    @staticmethod
     def _sample_from_logits(
-        logits: torch.Tensor, temperature: float = 0.0, top_k: int = 40
+        logits: torch.Tensor,
+        temperature: float = 0.0,
+        top_k: int = 40,
+        token_counts: dict[int, int] | None = None,
+        repetition_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
     ) -> int:
+        logits = HuesV2Model._apply_penalties(
+            logits,
+            token_counts=token_counts,
+            repetition_penalty=repetition_penalty,
+            frequency_penalty=frequency_penalty,
+        )
         if temperature <= 0.0:
             return int(torch.argmax(logits, dim=-1).item())
         scaled = logits / temperature

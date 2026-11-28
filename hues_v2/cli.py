@@ -9,7 +9,7 @@ import torch
 from .apollo import ApolloOptimizer
 from .chat import run_interactive_chat
 from .config import HuesV2Config
-from .data_huesos import collect_huesos_corpus
+from .data_huesos import build_huesos_qa_chunks, collect_huesos_corpus
 from .model import HuesV2Model
 from .sleep import EpisodeArchive, SleepConsolidator
 from .tags import infer_tags_from_text, tags_to_multihot
@@ -135,12 +135,19 @@ def cmd_smoke() -> None:
     )
 
 
-def cmd_prepare_huesos(repo_path: str, out_path: str, max_chars: int) -> None:
+def cmd_prepare_huesos(
+    repo_path: str,
+    out_path: str,
+    max_chars: int,
+    with_qa: bool = True,
+) -> None:
     chunks = collect_huesos_corpus(repo_path, max_chars=max_chars)
+    qa_chunks = build_huesos_qa_chunks(chunks) if with_qa else []
+    all_chunks = chunks + qa_chunks
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as f:
-        for ch in chunks:
+        for ch in all_chunks:
             f.write(
                 json.dumps(
                     {"rel_path": ch.rel_path, "kind": ch.kind, "text": ch.text},
@@ -150,7 +157,9 @@ def cmd_prepare_huesos(repo_path: str, out_path: str, max_chars: int) -> None:
             )
     rust_n = sum(1 for c in chunks if c.kind == "rust")
     md_n = sum(1 for c in chunks if c.kind == "markdown")
-    print(f"Prepared {len(chunks)} chunks (rust={rust_n}, markdown={md_n}) -> {out}")
+    print(
+        f"Prepared {len(all_chunks)} chunks (rust={rust_n}, markdown={md_n}, qa={len(qa_chunks)}) -> {out}"
+    )
 
 
 def cmd_train_tok(corpus_path: str, out_path: str, vocab_size: int, min_freq: int) -> None:
@@ -264,6 +273,7 @@ def main(argv: list[str] | None = None) -> None:
     p_prep.add_argument("repo_path", help="Local path to HuesOS checkout")
     p_prep.add_argument("--out", default="huesos_corpus.jsonl", help="Output JSONL path")
     p_prep.add_argument("--max-chars", type=int, default=1600)
+    p_prep.add_argument("--no-qa", action="store_true", help="Skip synthesized <user>/<assistant> Q&A pairs")
 
     p_tok = sub.add_parser("train-tok", help="Train ByteBPETokenizer on JSONL or text corpus")
     p_tok.add_argument("corpus", help="Path to corpus .jsonl or .txt")
@@ -295,6 +305,8 @@ def main(argv: list[str] | None = None) -> None:
     p_chat.add_argument("--tok", default="hues_v2_tokenizer.json")
     p_chat.add_argument("--archive", default="hues_v2_archive.sqlite3")
     p_chat.add_argument("--temp", type=float, default=0.0)
+    p_chat.add_argument("--rep-penalty", type=float, default=1.20)
+    p_chat.add_argument("--freq-penalty", type=float, default=0.70)
 
     args = parser.parse_args(argv)
     if args.command == "budget":
@@ -302,7 +314,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "smoke":
         cmd_smoke()
     elif args.command == "prepare-huesos":
-        cmd_prepare_huesos(args.repo_path, args.out, args.max_chars)
+        cmd_prepare_huesos(args.repo_path, args.out, args.max_chars, with_qa=not args.no_qa)
     elif args.command == "train-tok":
         cmd_train_tok(args.corpus, args.out, args.vocab_size, args.min_freq)
     elif args.command == "train":
@@ -314,6 +326,8 @@ def main(argv: list[str] | None = None) -> None:
             tok_path=args.tok,
             archive_path=args.archive,
             temperature=args.temp,
+            repetition_penalty=args.rep_penalty,
+            frequency_penalty=args.freq_penalty,
         )
 
 
