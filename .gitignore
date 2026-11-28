@@ -5,3 +5,7 @@ venv/
 .env
 *.pt
 *.pt.tmp
+*.sqlite3
+*.jsonl
+*.mmap
+

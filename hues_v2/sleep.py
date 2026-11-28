@@ -1,0 +1,487 @@
+"""3-Phase Sleep Consolidation (Nested Learning + Titans Surprise + Replay + Eval Gate + Growth)."""
+
+from dataclasses import dataclass
+import hashlib
+from pathlib import Path
+import sqlite3
+import struct
+import time
+import zlib
+
+import torch
+import torch.nn.functional as F
+
+from .apollo import ApolloOptimizer
+from .model import HuesV2Model
+from .titans import TitansState
+
+
+@dataclass
+class SleepReport:
+    sleep_index: int
+    kept_episodes: int
+    dropped_water: int
+    dropped_noise: int
+    dedup_merged: int
+    pre_eval_loss: float | None
+    post_eval_loss: float | None
+    rolled_back: bool
+    train_loss_before: float
+    train_loss_after: float
+    experts_grown: int
+    engram_slots_added: int
+    total_params_before: int
+    total_params_after: int
+
+
+class EpisodeArchive:
+    """SQLite + zlib compressed episodic memory store with cosine deduplication."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS episodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sha256 TEXT UNIQUE NOT NULL,
+                text_zlib BLOB NOT NULL,
+                token_ids_zlib BLOB NOT NULL,
+                embed BLOB NOT NULL,
+                embed_dim INTEGER NOT NULL,
+                surprise REAL NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    @staticmethod
+    def _pack_vec(vec: torch.Tensor) -> bytes:
+        v = F.normalize(vec.detach().float().cpu().flatten(), dim=0)
+        vals = v.tolist()
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    @staticmethod
+    def _unpack_vec(blob: bytes, dim: int) -> torch.Tensor:
+        vals = struct.unpack(f"<{dim}f", blob)
+        return torch.tensor(vals, dtype=torch.float32)
+
+    @staticmethod
+    def _pack_ids(token_ids: list[int]) -> bytes:
+        raw = struct.pack(f"<{len(token_ids)}I", *(int(x) for x in token_ids))
+        return zlib.compress(raw, level=6)
+
+    @staticmethod
+    def _unpack_ids(blob: bytes) -> list[int]:
+        raw = zlib.decompress(blob)
+        count = len(raw) // 4
+        return list(struct.unpack(f"<{count}I", raw))
+
+    def count(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) FROM episodes").fetchone()
+        return int(row[0]) if row else 0
+
+    def add_or_dedup(
+        self,
+        text: str,
+        token_ids: list[int],
+        embedding: torch.Tensor,
+        surprise: float,
+        dedup_threshold: float = 0.90,
+    ) -> tuple[bool, int]:
+        """
+        Insert episode compressed with zlib or merge if cosine similarity >= threshold.
+        Returns (inserted_new: bool, episode_id: int).
+        """
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        existing = self.conn.execute(
+            "SELECT id FROM episodes WHERE sha256 = ?", (sha,)
+        ).fetchone()
+        if existing is not None:
+            ep_id = int(existing[0])
+            self.conn.execute(
+                "UPDATE episodes SET importance = importance + 1 WHERE id = ?",
+                (ep_id,),
+            )
+            self.conn.commit()
+            return False, ep_id
+
+        q_vec = F.normalize(embedding.detach().float().cpu().flatten(), dim=0)
+        q_dim = int(q_vec.numel())
+
+        # Check semantic similarity against recent/important entries
+        rows = self.conn.execute(
+            "SELECT id, embed, embed_dim FROM episodes WHERE embed_dim = ? ORDER BY importance DESC, id DESC LIMIT 512",
+            (q_dim,),
+        ).fetchall()
+        for ep_id, blob, dim in rows:
+            stored_vec = self._unpack_vec(blob, dim)
+            sim = float(torch.dot(q_vec, stored_vec).item())
+            if sim >= dedup_threshold:
+                self.conn.execute(
+                    "UPDATE episodes SET importance = importance + 1, surprise = MAX(surprise, ?) WHERE id = ?",
+                    (float(surprise), int(ep_id)),
+                )
+                self.conn.commit()
+                return False, int(ep_id)
+
+        cur = self.conn.execute(
+            """
+            INSERT INTO episodes (sha256, text_zlib, token_ids_zlib, embed, embed_dim, surprise, importance, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                sha,
+                zlib.compress(text.encode("utf-8"), level=6),
+                self._pack_ids(token_ids),
+                self._pack_vec(q_vec),
+                q_dim,
+                float(surprise),
+                time.time(),
+            ),
+        )
+        self.conn.commit()
+        return True, int(cur.lastrowid)
+
+    def sample_replay(self, k: int) -> list[list[int]]:
+        if k <= 0:
+            return []
+        rows = self.conn.execute(
+            "SELECT token_ids_zlib FROM episodes ORDER BY importance DESC, RANDOM() LIMIT ?",
+            (k,),
+        ).fetchall()
+        return [self._unpack_ids(r[0]) for r in rows]
+
+    def retrieve_similar(self, query_embedding: torch.Tensor, top_k: int = 4) -> list[tuple[float, str]]:
+        q_vec = F.normalize(query_embedding.detach().float().cpu().flatten(), dim=0)
+        q_dim = int(q_vec.numel())
+        rows = self.conn.execute(
+            "SELECT text_zlib, embed, embed_dim FROM episodes WHERE embed_dim = ?",
+            (q_dim,),
+        ).fetchall()
+        scored: list[tuple[float, str]] = []
+        for t_blob, e_blob, dim in rows:
+            sim = float(torch.dot(q_vec, self._unpack_vec(e_blob, dim)).item())
+            text = zlib.decompress(t_blob).decode("utf-8", errors="replace")
+            scored.append((sim, text))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored[:top_k]
+
+
+def build_nested_param_groups(
+    model: HuesV2Model,
+    base_lr: float = 5e-4,
+    freeze_stem: bool = True,
+) -> list[dict]:
+    """
+    Nested Learning / Hope multi-timescale learning rates:
+    - Slow: Brainstem + Cortex Attention (frozen or 0.1x LR)
+    - Medium: Shared Experts + Routed MoE + Engram + Embeddings (0.5x LR)
+    - Fast: Titans LTM (1.0x LR)
+    """
+    slow_params = []
+    medium_params = []
+    fast_params = []
+
+    for name, p in model.named_parameters():
+        if name.startswith("stem."):
+            if freeze_stem:
+                continue
+            if p.requires_grad:
+                slow_params.append(p)
+        elif not p.requires_grad:
+            continue
+        elif ".attn." in name or ".attn_norm." in name:
+            slow_params.append(p)
+        elif ".titans." in name:
+            fast_params.append(p)
+        else:
+            medium_params.append(p)
+
+    groups = []
+    if slow_params:
+        groups.append({"params": slow_params, "lr": base_lr * 0.1})
+    if medium_params:
+        groups.append({"params": medium_params, "lr": base_lr * 0.5})
+    if fast_params:
+        groups.append({"params": fast_params, "lr": base_lr})
+    return groups
+
+
+class SleepConsolidator:
+    """
+    Orchestrates transactional 3-phase continual learning when working context fills up.
+    """
+
+    def __init__(
+        self,
+        model: HuesV2Model,
+        archive: EpisodeArchive | None = None,
+        base_lr: float = 5e-4,
+        freeze_stem: bool = True,
+        min_surprise: float = 0.20,
+        max_surprise: float = 12.0,
+        eval_tolerance: float = 0.05,
+        growth_surprise_threshold: float = 3.5,
+        max_experts_per_layer: int = 64,
+        engram_growth_slots: int = 8192,
+        apollo_rank: int = 16,
+    ) -> None:
+        self.model = model
+        self.archive = archive if archive is not None else EpisodeArchive(":memory:")
+        self.base_lr = base_lr
+        self.freeze_stem = freeze_stem
+        self.min_surprise = min_surprise
+        self.max_surprise = max_surprise
+        self.eval_tolerance = eval_tolerance
+        self.growth_surprise_threshold = growth_surprise_threshold
+        self.max_experts_per_layer = max_experts_per_layer
+        self.engram_growth_slots = engram_growth_slots
+        self.apollo_rank = apollo_rank
+
+        self.sleep_count = 0
+        self.optimizer = self._build_optimizer()
+        self.titans_states: dict[int, TitansState] = self.model.cortex.init_titans_states()
+
+    def _build_optimizer(self) -> ApolloOptimizer:
+        groups = build_nested_param_groups(
+            self.model, base_lr=self.base_lr, freeze_stem=self.freeze_stem
+        )
+        return ApolloOptimizer(groups, lr=self.base_lr, rank=self.apollo_rank)
+
+    @torch.no_grad()
+    def _compute_loss_and_embed(
+        self, token_ids: list[int], device: torch.device
+    ) -> tuple[float, torch.Tensor, torch.Tensor]:
+        if len(token_ids) < 2:
+            return 0.0, torch.zeros(self.model.cfg.d_emb), torch.empty(0)
+        seq = torch.tensor([token_ids], dtype=torch.long, device=device)
+        x = seq[:, :-1]
+        y = seq[:, 1:]
+        was_training = self.model.training
+        self.model.eval()
+        out = self.model(x, targets=y, update_titans=False, update_moe_bias=False)
+        if was_training:
+            self.model.train()
+        loss_val = float(out["cortex_loss"].item())
+        assoc_vec = out["assoc_query"][:, -1, :].squeeze(0).detach().cpu()
+        hidden_sample = out["hidden"].reshape(-1, self.model.cfg.d_cortex).detach().cpu()
+        return loss_val, assoc_vec, hidden_sample
+
+    @torch.no_grad()
+    def evaluate_validation(
+        self, eval_sequences: list[list[int]] | None, device: torch.device
+    ) -> float | None:
+        if not eval_sequences:
+            return None
+        was_training = self.model.training
+        self.model.eval()
+        losses: list[float] = []
+        for ids in eval_sequences:
+            if len(ids) < 2:
+                continue
+            seq = torch.tensor([ids], dtype=torch.long, device=device)
+            out = self.model(
+                seq[:, :-1],
+                targets=seq[:, 1:],
+                update_titans=False,
+                update_moe_bias=False,
+            )
+            losses.append(float(out["cortex_loss"].item()))
+        if was_training:
+            self.model.train()
+        return (sum(losses) / len(losses)) if losses else None
+
+    def run_sleep_cycle(
+        self,
+        episodes: list[tuple[str, list[int]]],
+        eval_sequences: list[list[int]] | None = None,
+        steps_per_cycle: int = 4,
+        batch_size: int = 2,
+        allow_growth: bool = True,
+    ) -> SleepReport:
+        """
+        Execute transactional 3-phase consolidation:
+        Phase 1: Surprise-weighted replay transfer (50% new / 50% archive) with APOLLO.
+        Phase 2: Curation (water/noise filtering, cosine dedup) + Eval Gate rollback.
+        Phase 3: SSD/SQLite archival + thresholded Residual SVD / Engram growth.
+        """
+        self.sleep_count += 1
+        device = next(self.model.parameters()).device
+        params_before = sum(p.numel() for p in self.model.parameters())
+
+        # Snapshot before sleep for transactional rollback
+        snapshot = {k: v.detach().clone() for k, v in self.model.state_dict().items()}
+        titans_snapshot = {k: v.clone() for k, v in self.titans_states.items()}
+        pre_eval = self.evaluate_validation(eval_sequences, device)
+
+        # Evaluate raw surprise of incoming episodes
+        scored_new: list[tuple[str, list[int], float, torch.Tensor, torch.Tensor]] = []
+        dropped_water = 0
+        dropped_noise = 0
+
+        for text, ids in episodes:
+            if len(ids) < 3:
+                dropped_water += 1
+                continue
+            loss_val, emb_vec, hidden_sample = self._compute_loss_and_embed(ids, device)
+            if loss_val < self.min_surprise:
+                dropped_water += 1
+                continue
+            if loss_val > self.max_surprise:
+                dropped_noise += 1
+                continue
+            scored_new.append((text, ids, loss_val, emb_vec, hidden_sample))
+
+        train_loss_before = (
+            sum(item[2] for item in scored_new) / len(scored_new)
+            if scored_new
+            else 0.0
+        )
+
+        # Phase 1: Transfer with 50/50 Replay Mix
+        if scored_new:
+            replay_ids = self.archive.sample_replay(k=max(1, len(scored_new)))
+            train_pool: list[list[int]] = [item[1] for item in scored_new] + replay_ids
+            self.model.train()
+            max_len = max(len(s) for s in train_pool)
+
+            stem_prev_grad = {
+                name: p.requires_grad
+                for name, p in self.model.named_parameters()
+                if name.startswith("stem.")
+            }
+            if self.freeze_stem:
+                for p in self.model.stem.parameters():
+                    p.requires_grad_(False)
+
+            try:
+                for step_i in range(max(1, steps_per_cycle)):
+                    # Mini-batch round-robin sampling
+                    start = (step_i * batch_size) % len(train_pool)
+                    batch_seqs = [
+                        train_pool[(start + j) % len(train_pool)]
+                        for j in range(min(batch_size, len(train_pool)))
+                    ]
+                    padded = torch.zeros((len(batch_seqs), max_len), dtype=torch.long, device=device)
+                    for b_i, s in enumerate(batch_seqs):
+                        padded[b_i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+
+                    # Trim trailing all-pad columns
+                    nz = (padded != 0).any(dim=0).nonzero()
+                    if nz.numel() == 0:
+                        continue
+                    valid_cols = int(nz[-1].item()) + 1
+                    padded = padded[:, :valid_cols]
+                    if padded.shape[1] < 2:
+                        continue
+
+                    self.optimizer.zero_grad()
+                    out = self.model(
+                        padded[:, :-1],
+                        targets=padded[:, 1:],
+                        pad_id=0,
+                        titans_states=self.titans_states,
+                        update_titans=True,
+                        update_moe_bias=True,
+                    )
+                    if out["titans_states"] is not None:
+                        self.titans_states = out["titans_states"]
+                    out["loss"].backward()
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in self.model.parameters() if p.requires_grad],
+                        max_norm=1.0,
+                    )
+                    self.optimizer.step()
+            finally:
+                if self.freeze_stem:
+                    for name, p in self.model.named_parameters():
+                        if name in stem_prev_grad:
+                            p.requires_grad_(stem_prev_grad[name])
+
+        # Re-evaluate post-sleep loss on incoming items + Eval Gate
+        post_losses = []
+        residual_chunks = []
+        for _, ids, _, _, _ in scored_new:
+            l_after, _, h_after = self._compute_loss_and_embed(ids, device)
+            post_losses.append(l_after)
+            if h_after.numel() > 0:
+                residual_chunks.append(h_after)
+
+        train_loss_after = sum(post_losses) / len(post_losses) if post_losses else 0.0
+        post_eval = self.evaluate_validation(eval_sequences, device)
+
+        rolled_back = False
+        if (
+            pre_eval is not None
+            and post_eval is not None
+            and post_eval > pre_eval + self.eval_tolerance
+        ):
+            self.model.load_state_dict(snapshot, strict=True)
+            self.titans_states = titans_snapshot
+            rolled_back = True
+
+        # Phase 2 & 3: Archive curated episodes & thresholded growth
+        kept_episodes = 0
+        dedup_merged = 0
+        for text, ids, l_val, emb_vec, _ in scored_new:
+            inserted, _ = self.archive.add_or_dedup(text, ids, emb_vec, surprise=l_val)
+            if inserted:
+                kept_episodes += 1
+            else:
+                dedup_merged += 1
+
+        experts_grown = 0
+        engram_added = 0
+        if (
+            allow_growth
+            and not rolled_back
+            and scored_new
+            and train_loss_after > self.growth_surprise_threshold
+        ):
+            # Grow 1 expert in the layer with highest load concentration (within cap)
+            residual_mat = (
+                torch.cat(residual_chunks, dim=0) if residual_chunks else None
+            )
+            target_layer = max(
+                self.model.cortex.layers,
+                key=lambda lyr: float(lyr.moe.expert_load_ema.max().item()),
+            )
+            if len(target_layer.moe.experts) < self.max_experts_per_layer:
+                target_layer.moe.grow_expert_from_residual(residual_mat)
+                experts_grown += 1
+
+            # Expand first Engram bank if present
+            for lyr in self.model.cortex.layers:
+                if lyr.engram is not None:
+                    lyr.engram.expand_capacity(self.engram_growth_slots)
+                    engram_added += self.engram_growth_slots
+                    break
+
+            # Rebuild optimizer parameter groups to include newly grown parameters
+            self.optimizer = self._build_optimizer()
+
+        params_after = sum(p.numel() for p in self.model.parameters())
+        return SleepReport(
+            sleep_index=self.sleep_count,
+            kept_episodes=kept_episodes,
+            dropped_water=dropped_water,
+            dropped_noise=dropped_noise,
+            dedup_merged=dedup_merged,
+            pre_eval_loss=pre_eval,
+            post_eval_loss=post_eval,
+            rolled_back=rolled_back,
+            train_loss_before=train_loss_before,
+            train_loss_after=train_loss_after,
+            experts_grown=experts_grown,
+            engram_slots_added=engram_added,
+            total_params_before=params_before,
+            total_params_after=params_after,
+        )

@@ -1,0 +1,407 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
+
+class TokenizerAndDataTests(unittest.TestCase):
+    def test_byte_bpe_lossless_roundtrip_and_persistence(self):
+        from hues_v2.tokenizer import ByteBPETokenizer
+
+        corpus = [
+            "Привет бро! HuesOS — микроядро на Rust -> Ring-3 :: HxFS v7 🚀",
+            "pub fn schedule_next(cpu: u32) -> Option<TaskId> { None }",
+            "<think> Проверка тега </think> Ответ с пунктуацией, цифрами 12345 и \nпереносом.",
+        ]
+        tok = ByteBPETokenizer()
+        tok.train(corpus * 3, vocab_size=400, min_frequency=2)
+        self.assertGreater(len(tok.merges), 10)
+
+        for sample in corpus:
+            ids = tok.encode(sample, add_bos=True, add_eos=True)
+            self.assertEqual(ids[0], tok.bos_id)
+            self.assertEqual(ids[-1], tok.eos_id)
+            decoded = tok.decode(ids, skip_special=True)
+            self.assertEqual(decoded, sample.replace("<think>", "").replace("</think>", ""))
+            self.assertEqual(tok.decode(ids, skip_special=False), f"<bos>{sample}<eos>")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "tok.json"
+            tok.save(p)
+            tok2 = ByteBPETokenizer.load(p)
+            for sample in corpus:
+                self.assertEqual(tok.encode(sample), tok2.encode(sample))
+
+    def test_huesos_corpus_filter_and_structural_chunking(self):
+        from hues_v2.data_huesos import collect_huesos_corpus
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "third_party" / "doom").mkdir(parents=True)
+            (root / "third_party" / "doom" / "doom.rs").write_text("pub fn doom() {}", encoding="utf-8")
+
+            (root / "crates" / "kernel" / "src").mkdir(parents=True)
+            (root / "crates" / "kernel" / "src" / "sched.rs").write_text(
+                "/// EEVDF scheduler\npub struct Scheduler {\n    tick: u64,\n}\n\n"
+                "pub fn pick_next() -> usize {\n    0\n}\n",
+                encoding="utf-8",
+            )
+            hex_table = "pub static TABLE: &[u32] = &[\n" + ", ".join(["0x1a2b"] * 80) + "\n];\n"
+            (root / "crates" / "kernel" / "src" / "tables.rs").write_text(hex_table, encoding="utf-8")
+
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "SCHED.md").write_text(
+                "# Scheduler\nEEVDF design\n\n## Runqueue\nPer-CPU queues\n",
+                encoding="utf-8",
+            )
+            (root / "Cargo.lock").write_text("[[package]]\nname = \"x\"\n", encoding="utf-8")
+
+            chunks = collect_huesos_corpus(root, max_chars=500)
+            rel_paths = {c.rel_path for c in chunks}
+            self.assertIn("crates/kernel/src/sched.rs", rel_paths)
+            self.assertIn("docs/SCHED.md", rel_paths)
+            self.assertNotIn("third_party/doom/doom.rs", rel_paths)
+            self.assertNotIn("crates/kernel/src/tables.rs", rel_paths)
+            self.assertNotIn("Cargo.lock", rel_paths)
+            self.assertTrue(any(c.text.startswith("// file: crates/kernel/src/sched.rs") for c in chunks))
+            self.assertTrue(any(c.text.startswith("# file: docs/SCHED.md") for c in chunks))
+
+    def test_core_tag_inference(self):
+        from hues_v2.tags import CORE_TAGS, infer_tags_from_text, tags_to_multihot
+
+        tags = infer_tags_from_text(
+            "Как работает HxFS v7? pub fn mount() -> Result<(), Err> { todo!() }",
+            rel_path="crates/hxfs/src/lib.rs",
+            kind="rust",
+        )
+        self.assertIn(CORE_TAGS.index("#rust"), tags)
+        self.assertIn(CORE_TAGS.index("#huesos"), tags)
+        self.assertIn(CORE_TAGS.index("#russian"), tags)
+        self.assertIn(CORE_TAGS.index("#question"), tags)
+        self.assertIn(CORE_TAGS.index("#code"), tags)
+
+        if torch is not None:
+            vec = tags_to_multihot(tags, num_tags=64)
+            self.assertEqual(tuple(vec.shape), (64,))
+            self.assertGreaterEqual(float(vec.sum().item()), 5.0)
+
+
+@unittest.skipIf(torch is None, "PyTorch is required for HuesV2 model tests")
+class HuesV2ModelTests(unittest.TestCase):
+    def test_500m_and_small_30m_budgets_on_meta_device(self):
+        from hues_v2 import HuesV2Config, HuesV2Model
+
+        cfg_500 = HuesV2Config.prototype_500m()
+        with torch.device("meta"):
+            model_500 = HuesV2Model(cfg_500)
+        rep_500 = model_500.parameter_report()
+        self.assertGreater(rep_500["total"], 500_000_000)
+        self.assertLess(rep_500["total"], 525_000_000)
+        self.assertLess(rep_500["stem"], 26_000_000)
+        self.assertGreater(rep_500["cortex_mtp"], 4_000_000)
+        self.assertGreater(rep_500["engram"], 95_000_000)
+        self.assertLess(rep_500["active_stem_plus_cortex"], 135_000_000)
+
+        cfg_small = HuesV2Config.small_30m()
+        with torch.device("meta"):
+            model_small = HuesV2Model(cfg_small)
+        rep_small = model_small.parameter_report()
+        self.assertGreater(rep_small["total"], 25_000_000)
+        self.assertLess(rep_small["total"], 45_000_000)
+        self.assertLess(rep_small["active_stem_plus_cortex"], 20_000_000)
+
+    def test_nonverbal_brainstem_outputs_tags_bridge_and_assoc(self):
+        from hues_v2 import HuesV2Config, HuesV2Model
+
+        cfg = HuesV2Config.tiny_debug()
+        model = HuesV2Model(cfg)
+        self.assertFalse(hasattr(model.stem, "lm_head"))
+        self.assertFalse(hasattr(model.stem, "mtp_proj"))
+
+        x = torch.randint(8, cfg.vocab_size, (2, 10))
+        out = model(x, targets=x, pad_id=0)
+        self.assertEqual(tuple(out["tag_probs"].shape), (2, 10, cfg.num_tags))
+        self.assertTrue(bool((out["tag_probs"] >= 0).all() and (out["tag_probs"] <= 1).all()))
+        self.assertEqual(tuple(out["assoc_query"].shape), (2, 10, cfg.d_emb))
+        self.assertGreater(float(out["mtp_loss"].item()), 0.0)
+
+        analysis = model.analyze_prompt(x[:1])
+        self.assertGreaterEqual(len(analysis["top_tags"]), 1)
+        self.assertLessEqual(len(analysis["top_tags"]), 5)
+        self.assertEqual(tuple(analysis["assoc_query"].shape), (1, cfg.d_emb))
+
+    def test_engram_cached_decode_matches_full_sequence(self):
+        from hues_v2.engram import EngramMemory
+
+        torch.manual_seed(7)
+        engram = EngramMemory(d_model=64, num_slots=256, d_engram=16, conv_kernel=1)
+        engram.eval()
+        ids = torch.tensor([[12, 44, 79, 103, 18]], dtype=torch.long)
+        hidden = torch.randn(1, 5, 64)
+
+        full_out = engram(hidden, ids)
+        step_out = engram(hidden[:, 3:4, :], ids[:, 3:4], prev_tokens=ids[:, :3])
+        self.assertTrue(torch.allclose(full_out[:, 3:4, :], step_out, atol=1e-6))
+
+        old_p = sum(p.numel() for p in engram.parameters())
+        total_slots = engram.expand_capacity(64)
+        self.assertEqual(total_slots, 320)
+        self.assertGreater(sum(p.numel() for p in engram.parameters()), old_p)
+
+    def test_titans_ltm_is_causal_and_updates_on_surprise(self):
+        from hues_v2.titans import TitansLTM
+
+        torch.manual_seed(11)
+        ltm = TitansLTM(d_model=48, d_mem=32, d_ff=64, chunk_size=4)
+        state0 = ltm.init_state()
+
+        x1 = torch.randn(1, 10, 48)
+        x2 = x1.clone()
+        x2[:, 6:, :] = torch.randn(1, 4, 48)
+
+        out1, next_state = ltm(x1, state=state0, update_memory=True)
+        out2, _ = ltm(x2, state=state0, update_memory=True)
+
+        self.assertTrue(torch.allclose(out1[:, :4, :], out2[:, :4, :], atol=1e-6))
+        self.assertFalse(torch.allclose(next_state.w1, state0.w1))
+        self.assertGreaterEqual(next_state.last_surprise, 0.0)
+
+        _, frozen_state = ltm(x1, state=state0, update_memory=False)
+        self.assertTrue(torch.allclose(frozen_state.w1, state0.w1))
+
+    def test_moe_tag_prior_routing_and_svd_mitosis(self):
+        from hues_v2.cortex import DeepSeekMoELayer
+
+        torch.manual_seed(3)
+        moe = DeepSeekMoELayer(
+            d_model=48,
+            shared_d_ff=64,
+            n_experts=4,
+            expert_d_ff=48,
+            top_k=2,
+            num_tags=16,
+            tag_prior_scale=2.0,
+        )
+        x = torch.randn(2, 5, 48)
+        tag_a = torch.zeros(2, 1, 16)
+        tag_a[:, :, 0] = 1.0
+        tag_b = torch.zeros(2, 1, 16)
+        tag_b[:, :, 7] = 1.0
+
+        out_a, counts_a, entropy = moe(x, tag_prior=tag_a, update_balance_bias=True)
+        out_b, _, _ = moe(x, tag_prior=tag_b, update_balance_bias=False)
+        self.assertEqual(tuple(out_a.shape), (2, 5, 48))
+        self.assertEqual(int(counts_a.sum().item()), 2 * 5 * 2)
+        self.assertGreater(entropy, 0.0)
+        self.assertFalse(torch.allclose(out_a, out_b))
+
+        residual = torch.randn(16, 48)
+        new_n = moe.grow_expert_from_residual(residual)
+        self.assertEqual(new_n, 5)
+        self.assertEqual(len(moe.experts), 5)
+        self.assertEqual(moe.router.out_features, 5)
+        self.assertEqual(moe.tag_prior_proj.out_features, 5)
+        out_after, _, _ = moe(x, tag_prior=tag_a)
+        self.assertEqual(tuple(out_after.shape), (2, 5, 48))
+
+    def test_apollo_optimizer_and_cortex_mtp_speculative_exactness(self):
+        from hues_v2 import ApolloOptimizer, HuesV2Config, HuesV2Model
+
+        torch.manual_seed(42)
+        cfg = HuesV2Config.tiny_debug()
+        model = HuesV2Model(cfg)
+        opt = ApolloOptimizer(model.parameters(), lr=3e-3, rank=8)
+
+        batch = torch.randint(8, cfg.vocab_size, (2, 16))
+        tags = torch.zeros((2, cfg.num_tags))
+        tags[:, 0] = 1.0
+        model.train()
+        losses = []
+        for _ in range(5):
+            opt.zero_grad()
+            out = model(batch[:, :-1], targets=batch[:, 1:], tag_targets=tags, pad_id=0)
+            out["loss"].backward()
+            opt.step()
+            losses.append(float(out["loss"].item()))
+        self.assertLess(losses[-1], losses[0])
+
+        # Exactness check: greedy Cortex-MTP speculative decoding == greedy standard Cortex decoding
+        prompt = torch.randint(8, cfg.vocab_size, (1, 6))
+        seq_std, _, info_std = model.generate(
+            prompt,
+            max_new_tokens=10,
+            temperature=0.0,
+            speculative=False,
+            eos_id=None,
+            return_info=True,
+        )
+        seq_spec, _, info_spec = model.generate(
+            prompt,
+            max_new_tokens=10,
+            temperature=0.0,
+            speculative=True,
+            draft_steps=2,
+            eos_id=None,
+            return_info=True,
+        )
+        self.assertEqual(seq_std.tolist(), seq_spec.tolist())
+        self.assertEqual(info_std["spec_drafted"], 0)
+        self.assertGreater(info_spec["spec_drafted"], 0)
+
+    def test_sleep_3phase_eval_rollback_growth_and_checkpoint_roundtrip(self):
+        from hues_v2 import (
+            ByteBPETokenizer,
+            EpisodeArchive,
+            HuesV2Config,
+            HuesV2Model,
+            SleepConsolidator,
+        )
+
+        torch.manual_seed(19)
+        cfg = HuesV2Config.tiny_debug()
+        tok = ByteBPETokenizer()
+        texts = [
+            "HuesOS использует HxFS v7 и Ring-3 uACPI.",
+            "PCI менеджер работает через DeviceLease и IOMMU.",
+            "Rust микроядро планирует задачи через EEVDF.",
+        ]
+        tok.train(texts, vocab_size=cfg.vocab_size, min_frequency=1)
+        encoded = [tok.encode(t, add_bos=True, add_eos=True) for t in texts]
+
+        model = HuesV2Model(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "episodes.sqlite3"
+            ckpt_path = Path(tmp) / "hues_v2_test.pt"
+            archive = EpisodeArchive(db_path)
+            sleep = SleepConsolidator(
+                model,
+                archive=archive,
+                base_lr=1e-3,
+                growth_surprise_threshold=1.0,
+                engram_growth_slots=64,
+                apollo_rank=8,
+            )
+
+            snap = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            sleep.eval_tolerance = -10.0
+            rep_rb = sleep.run_sleep_cycle(
+                [(texts[0], encoded[0])],
+                eval_sequences=[encoded[2]],
+                steps_per_cycle=2,
+                allow_growth=True,
+            )
+            self.assertTrue(rep_rb.rolled_back)
+            self.assertEqual(rep_rb.experts_grown, 0)
+            for k, v in model.state_dict().items():
+                self.assertTrue(torch.allclose(v, snap[k]))
+
+            sleep.eval_tolerance = 5.0
+            rep_ok = sleep.run_sleep_cycle(
+                [(texts[0], encoded[0]), (texts[1], encoded[1])],
+                eval_sequences=[encoded[2]],
+                steps_per_cycle=2,
+                allow_growth=True,
+            )
+            self.assertFalse(rep_ok.rolled_back)
+            self.assertGreater(rep_ok.total_params_after, rep_ok.total_params_before)
+            self.assertEqual(rep_ok.experts_grown, 1)
+            self.assertEqual(rep_ok.engram_slots_added, 64)
+            self.assertGreaterEqual(archive.count(), 1)
+
+            model.save_checkpoint(ckpt_path, extra_meta={"sleep_cycles": 2})
+            reloaded, meta = HuesV2Model.load_checkpoint(ckpt_path)
+            self.assertEqual(meta["sleep_cycles"], 2)
+            reloaded.eval()
+            model.eval()
+            probe = torch.tensor([encoded[0][:6]], dtype=torch.long)
+            with torch.no_grad():
+                out1 = model(probe)["logits"]
+                out2 = reloaded(probe)["logits"]
+            self.assertTrue(torch.allclose(out1, out2, atol=1e-6))
+            archive.close()
+
+    def test_trainer_and_chat_session_end_to_end(self):
+        from hues_v2 import (
+            ByteBPETokenizer,
+            HuesV2ChatSession,
+            HuesV2Config,
+            HuesV2Model,
+            HuesV2Trainer,
+            TrainConfig,
+            load_training_samples,
+        )
+
+        torch.manual_seed(77)
+        cfg = HuesV2Config.tiny_debug()
+        docs = [
+            "HuesOS использует микроядро на Rust и файловую систему HxFS v7.",
+            "EEVDF планировщик управляет задачами в Ring-3 с помощью IOMMU.",
+            "uACPI обрабатывает ACPI таблицы и прерывания PCIe.",
+            "DeviceLease контролирует DMA буферы драйверов ядра.",
+            "Slab allocator выделяет страницы памяти для процессов.",
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus_p = Path(tmp) / "corpus.txt"
+            corpus_p.write_text("\n".join(docs * 2), encoding="utf-8")
+            ckpt_p = Path(tmp) / "trained.pt"
+            tok_p = Path(tmp) / "tok.json"
+            db_p = Path(tmp) / "archive.sqlite3"
+
+            tok = ByteBPETokenizer()
+            tok.train(docs, vocab_size=cfg.vocab_size, min_frequency=1)
+            samples = load_training_samples(corpus_p, tok, num_tags=cfg.num_tags, seq_len=48)
+            self.assertGreaterEqual(len(samples), 6)
+
+            model = HuesV2Model(cfg)
+            tcfg = TrainConfig(
+                max_steps=12,
+                batch_size=2,
+                seq_len=48,
+                lr=3e-3,
+                warmup_steps=2,
+                apollo_rank=8,
+                eval_interval=6,
+                save_interval=12,
+            )
+            trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
+            summary = trainer.train(samples, checkpoint_path=ckpt_p)
+            self.assertTrue(ckpt_p.exists())
+            self.assertIsNotNone(summary["initial_val_loss"])
+            self.assertIsNotNone(summary["final_val_loss"])
+            self.assertLess(summary["final_val_loss"], summary["initial_val_loss"])
+            self.assertLess(summary["final_val_ppl"], summary["initial_val_ppl"])
+
+            session = HuesV2ChatSession(
+                model=model,
+                tokenizer=tok,
+                archive_path=db_p,
+                checkpoint_path=ckpt_p,
+                tokenizer_path=tok_p,
+                max_new_tokens=10,
+            )
+            try:
+                session.teach("Что такое HxFS?", "HxFS v7 — файловая система HuesOS с CoW.")
+                rep = session.run_sleep(allow_growth=True)
+                self.assertIsNotNone(rep)
+                tag_info = session.inspect_tags("Покажи код HxFS на Rust")
+                self.assertGreaterEqual(len(tag_info["top_tags"]), 1)
+                self.assertLessEqual(len(tag_info["top_tags"]), 5)
+
+                ans = session.reply("Что такое HxFS?")
+                self.assertIn("top_tags", ans)
+                self.assertIn("spec_drafted", ans)
+                st = session.stats()
+                self.assertGreaterEqual(st["sleep_cycles"], 1)
+                session.save_all()
+                self.assertTrue(tok_p.exists())
+            finally:
+                session.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
