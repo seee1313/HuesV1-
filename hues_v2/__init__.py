@@ -4,7 +4,7 @@ from .apollo import ApolloOptimizer
 from .chat import HuesV2ChatSession, run_interactive_chat
 from .config import HuesV2Config
 from .cortex import CortexOutput, DeepSeekMoELayer, HuesV2Cortex, HuesV2CortexLayer
-from .data_huesos import CorpusChunk, collect_huesos_corpus
+from .data_huesos import CorpusChunk, build_huesos_qa_chunks, collect_huesos_corpus
 from .engram import EngramMemory
 from .model import HuesV2Model
 from .sleep import EpisodeArchive, SleepConsolidator, SleepReport
@@ -36,6 +36,7 @@ __all__ = [
     "TitansLTM",
     "TitansState",
     "TrainConfig",
+    "build_huesos_qa_chunks",
     "collect_huesos_corpus",
     "format_top_tags",
     "infer_tags_from_text",

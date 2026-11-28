@@ -38,7 +38,7 @@ def _bytes_to_unicode() -> dict[int, str]:
 
 
 _PRETOKEN_RE = re.compile(
-    r"->|=>|::| ?[A-Za-zА-Яа-яЁё]+| ?[0-9]+| ?[^\sA-Za-zА-Яа-яЁё0-9]+|\s+"
+    r"->|=>|::| ?[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_]*| ?[0-9]+| ?[^\sA-Za-zА-Яа-яЁё0-9_]+|\s+"
 )
 _SPECIAL_RE = re.compile(
     "(" + "|".join(re.escape(tok) for tok in SPECIAL_TOKENS) + ")"

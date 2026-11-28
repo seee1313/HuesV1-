@@ -431,6 +431,9 @@ class HuesV2Cortex(nn.Module):
         cur_tok_embed: torch.Tensor,
         embed_weight: torch.Tensor,
         n_draft: int = 2,
+        token_counts: dict[int, int] | None = None,
+        repetition_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
     ) -> list[int]:
         """
         Fast multi-token draft from Cortex's single MTP block (no full 12-layer MoE traversal).
@@ -438,6 +441,8 @@ class HuesV2Cortex(nn.Module):
         cur_tok_embed: [1, 1, d_emb] embedding of the current unverified token
         """
         drafts: list[int] = []
+        use_pen = bool(token_counts) and (repetition_penalty != 1.0 or frequency_penalty != 0.0)
+        cur_counts = dict(token_counts) if use_pen else None
         h_mtp = last_hidden
         tok_emb = cur_tok_embed
         for _ in range(n_draft):
@@ -450,8 +455,24 @@ class HuesV2Cortex(nn.Module):
             )
             h_mtp, _ = self.mtp_block(combined, use_cache=False)
             logits = self._project_logits(h_mtp, embed_weight)[:, -1, :]
+            if cur_counts:
+                items = sorted(cur_counts.items())
+                idx_t = torch.tensor([k for k, _ in items], dtype=torch.long, device=logits.device)
+                logits = logits.clone()
+                if repetition_penalty != 1.0:
+                    vals = logits[:, idx_t]
+                    logits[:, idx_t] = torch.where(
+                        vals > 0, vals / repetition_penalty, vals * repetition_penalty
+                    )
+                if frequency_penalty != 0.0:
+                    cnt_t = torch.tensor(
+                        [v for _, v in items], dtype=logits.dtype, device=logits.device
+                    ).unsqueeze(0)
+                    logits[:, idx_t] = logits[:, idx_t] - frequency_penalty * cnt_t
             tok = int(torch.argmax(logits, dim=-1).item())
             drafts.append(tok)
+            if cur_counts is not None:
+                cur_counts[tok] = cur_counts.get(tok, 0) + 1
             tok_emb = F.embedding(
                 torch.tensor([[tok]], device=last_hidden.device), embed_weight
             )

@@ -159,3 +159,76 @@ def collect_huesos_corpus(
         else:
             chunks.extend(chunk_rust(rel, content, max_chars=max_chars))
     return chunks
+
+
+_MD_HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
+_RUST_ITEM_RE = re.compile(
+    r"^(?:pub(?:\([^)]+\))?\s+)?(?:unsafe\s+)?(?:async\s+)?(fn|struct|enum|trait|mod)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.MULTILINE,
+)
+
+_DIALOGUE_ANCHORS: tuple[tuple[str, str], ...] = (
+    (
+        "Привет!",
+        "Привет! Я HuesV2 — гибридная модель (невербальный ассоциативный Ствол + разреженная Кора), созданная для работы с HuesOS и кодом на Rust.",
+    ),
+    (
+        "Что такое HuesOS?",
+        "HuesOS — это модульная микроядерная операционная система на языке Rust с драйверами в Ring-3, планировщиком EEVDF, файловой системой HxFS, uACPI и изоляцией DMA через IOMMU.",
+    ),
+    (
+        "Как работает твоя память?",
+        "Я использую быстрый Ствол мозга для тегов и ассоциаций, таблицу Engram O(1) для фактов, Titans LTM для свежих событий и 3-фазный сон с сохранением эпизодов на диск.",
+    ),
+)
+
+
+def build_huesos_qa_chunks(chunks: list[CorpusChunk]) -> list[CorpusChunk]:
+    """
+    Create <user> ... <assistant> ... training pairs directly from HuesOS docs & Rust code
+    plus concise Russian dialogue anchors so chat mode learns instruction-following naturally.
+    """
+    qa: list[CorpusChunk] = []
+    for q, a in _DIALOGUE_ANCHORS:
+        qa.append(
+            CorpusChunk(
+                rel_path="dialogue/anchors.md",
+                kind="qa",
+                text=f"<user> {q} <assistant> {a}",
+            )
+        )
+
+    for ch in chunks:
+        if ch.kind == "markdown":
+            body = ch.text.split("\n", 1)[1].strip() if "\n" in ch.text else ch.text
+            m = _MD_HEADING_RE.search(body)
+            topic = m.group(1).strip() if m else Path(ch.rel_path).stem
+            snippet = body[:1100].strip()
+            qa.append(
+                CorpusChunk(
+                    rel_path=ch.rel_path,
+                    kind="qa",
+                    text=(
+                        f"<user> Расскажи про \"{topic}\" в HuesOS ({ch.rel_path}). "
+                        f"<assistant> По документации {ch.rel_path}:\n{snippet}"
+                    ),
+                )
+            )
+        elif ch.kind == "rust":
+            body = ch.text.split("\n", 1)[1].strip() if "\n" in ch.text else ch.text
+            m = _RUST_ITEM_RE.search(body)
+            if m is None:
+                continue
+            item_kind, item_name = m.group(1), m.group(2)
+            snippet = body[:1100].strip()
+            qa.append(
+                CorpusChunk(
+                    rel_path=ch.rel_path,
+                    kind="qa",
+                    text=(
+                        f"<user> Покажи {item_kind} {item_name} из модуля {ch.rel_path} в HuesOS. "
+                        f"<assistant> Реализация в `{ch.rel_path}`:\n```rust\n{snippet}\n```"
+                    ),
+                )
+            )
+    return qa

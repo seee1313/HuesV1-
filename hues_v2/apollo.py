@@ -8,8 +8,10 @@ from torch.optim import Optimizer
 class ApolloOptimizer(Optimizer):
     """
     Approximated Gradient Scaling for Memory-Efficient LLM Optimization (APOLLO).
-    Maintains Adam moments only inside a low-rank random-projected subspace for large
-    2D matrices, cutting optimizer state RAM dramatically while retaining AdamW-like convergence.
+    - Dense 2D matrices: maintains Adam moments inside a low-rank subspace and scales
+      gradients per channel so update RMS matches full AdamW.
+    - Large sparse tables (vocab embeddings / Engram banks): uses 1D row-wise RMS scaling
+      over active rows only, keeping optimizer memory tiny without cross-token mixing.
     """
 
     def __init__(
@@ -21,8 +23,9 @@ class ApolloOptimizer(Optimizer):
         weight_decay: float = 0.01,
         rank: int = 16,
         proj_update_interval: int = 200,
-        scale_clip: float = 10.0,
+        scale_clip: float = 1e4,
         min_dim_for_proj: int = 32,
+        max_dense_rows: int = 4096,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -37,6 +40,7 @@ class ApolloOptimizer(Optimizer):
             proj_update_interval=proj_update_interval,
             scale_clip=scale_clip,
             min_dim_for_proj=min_dim_for_proj,
+            max_dense_rows=max_dense_rows,
         )
         super().__init__(params, defaults)
 
@@ -70,6 +74,7 @@ class ApolloOptimizer(Optimizer):
             interval = group["proj_update_interval"]
             scale_clip = group["scale_clip"]
             min_dim = group["min_dim_for_proj"]
+            max_dense_rows = group["max_dense_rows"]
 
             for p_idx, p in enumerate(group["params"]):
                 if p.grad is None:
@@ -79,11 +84,21 @@ class ApolloOptimizer(Optimizer):
                     raise RuntimeError("ApolloOptimizer does not support sparse gradients")
 
                 state = self.state[p]
-                use_apollo = p.ndim == 2 and min(p.shape) >= min_dim and max(p.shape) > rank_cfg
+                is_sparse_table = p.ndim == 2 and p.shape[0] > max_dense_rows
+                use_apollo = (
+                    (not is_sparse_table)
+                    and p.ndim == 2
+                    and min(p.shape) >= min_dim
+                    and max(p.shape) > rank_cfg
+                )
 
                 if len(state) == 0:
                     state["step"] = 0
-                    if use_apollo:
+                    if is_sparse_table:
+                        state["row_sq"] = torch.zeros(
+                            (p.shape[0], 1), device=p.device, dtype=torch.float32
+                        )
+                    elif use_apollo:
                         m, n = p.shape
                         eff_rank = min(rank_cfg, min(m, n))
                         # Project along the smaller axis to keep subspace state minimal
@@ -107,12 +122,28 @@ class ApolloOptimizer(Optimizer):
                 state["step"] += 1
                 step_num = state["step"]
 
-                if wd != 0.0:
-                    p.mul_(1.0 - lr * wd)
-
                 grad_f = grad.float()
                 bc1 = 1.0 - beta1 ** step_num
                 bc2 = 1.0 - beta2 ** step_num
+
+                if is_sparse_table:
+                    # Row-wise RMSProp only over rows with non-zero gradient
+                    active_mask = (grad_f != 0).any(dim=1)
+                    if active_mask.any():
+                        g_act = grad_f[active_mask]
+                        row_mean_sq = (g_act * g_act).mean(dim=1, keepdim=True)
+                        row_sq = state["row_sq"]
+                        row_sq[active_mask] = (
+                            beta2 * row_sq[active_mask] + (1.0 - beta2) * row_mean_sq
+                        )
+                        denom = (row_sq[active_mask] / bc2).sqrt().add_(eps)
+                        if wd != 0.0:
+                            p[active_mask] *= 1.0 - lr * wd
+                        p[active_mask] -= (lr * (g_act / denom)).to(p.dtype)
+                    continue
+
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
 
                 if not use_apollo:
                     exp_avg = state["exp_avg"]
@@ -148,17 +179,15 @@ class ApolloOptimizer(Optimizer):
                 u_sub = m_hat / (v_hat.sqrt() + eps)
 
                 if eff_rank == 1:
-                    # APOLLO-Mini tensor-wise scaling
-                    scale_factor = (
-                        u_sub.norm() / (g_sub.norm() + eps)
-                    ).clamp(max=scale_clip)
+                    u_rms = u_sub.norm() / math.sqrt(max(1, u_sub.numel()))
+                    g_rms = g_mat.norm() / math.sqrt(max(1, g_mat.numel()))
+                    scale_factor = (u_rms / (g_rms + eps)).clamp(max=scale_clip)
                     scaled_grad = g_mat * scale_factor
                 else:
-                    # Channel-wise adaptive gradient scaling
-                    ch_scale = (
-                        u_sub.norm(dim=1, keepdim=True)
-                        / (g_sub.norm(dim=1, keepdim=True) + eps)
-                    ).clamp(max=scale_clip)
+                    # Match AdamW step RMS along the inner dimension: rms(g_mat * scale) == rms(u_sub)
+                    u_rms = u_sub.norm(dim=1, keepdim=True) / math.sqrt(eff_rank)
+                    g_rms = g_mat.norm(dim=1, keepdim=True) / math.sqrt(inner_dim)
+                    ch_scale = (u_rms / (g_rms + eps)).clamp(max=scale_clip)
                     scaled_grad = g_mat * ch_scale
 
                 update = scaled_grad if proj_left else scaled_grad.t()

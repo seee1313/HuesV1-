@@ -23,6 +23,8 @@ class HuesV2ChatSession:
         tokenizer_path: str | Path = "hues_v2_tokenizer.json",
         context_token_limit: int = 512,
         temperature: float = 0.0,
+        repetition_penalty: float = 1.20,
+        frequency_penalty: float = 0.70,
         max_new_tokens: int = 64,
         speculative: bool = True,
     ) -> None:
@@ -32,6 +34,8 @@ class HuesV2ChatSession:
         self.tokenizer_path = Path(tokenizer_path)
         self.context_token_limit = context_token_limit
         self.temperature = temperature
+        self.repetition_penalty = repetition_penalty
+        self.frequency_penalty = frequency_penalty
         self.max_new_tokens = max_new_tokens
         self.speculative = speculative
 
@@ -156,6 +160,8 @@ class HuesV2ChatSession:
             prompt_t,
             max_new_tokens=self.max_new_tokens,
             temperature=self.temperature,
+            repetition_penalty=self.repetition_penalty,
+            frequency_penalty=self.frequency_penalty,
             eos_id=self.tokenizer.eos_id,
             speculative=self.speculative,
             titans_states=self.sleep.titans_states,
@@ -208,6 +214,8 @@ def run_interactive_chat(
     tok_path: str | None = None,
     archive_path: str = "hues_v2_archive.sqlite3",
     temperature: float = 0.0,
+    repetition_penalty: float = 1.20,
+    frequency_penalty: float = 0.70,
 ) -> None:
     ckpt = Path(ckpt_path) if ckpt_path else Path("hues_v2.pt")
     tok_p = Path(tok_path) if tok_path else Path("hues_v2_tokenizer.json")
@@ -237,6 +245,8 @@ def run_interactive_chat(
         checkpoint_path=ckpt,
         tokenizer_path=tok_p,
         temperature=temperature,
+        repetition_penalty=repetition_penalty,
+        frequency_penalty=frequency_penalty,
     )
 
     print("=" * 72)

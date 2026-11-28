@@ -70,6 +70,12 @@ class TokenizerAndDataTests(unittest.TestCase):
             self.assertTrue(any(c.text.startswith("// file: crates/kernel/src/sched.rs") for c in chunks))
             self.assertTrue(any(c.text.startswith("# file: docs/SCHED.md") for c in chunks))
 
+            from hues_v2.data_huesos import build_huesos_qa_chunks
+
+            qa_chunks = build_huesos_qa_chunks(chunks)
+            self.assertGreaterEqual(len(qa_chunks), 4)
+            self.assertTrue(all("<user>" in c.text and "<assistant>" in c.text for c in qa_chunks))
+
     def test_core_tag_inference(self):
         from hues_v2.tags import CORE_TAGS, infer_tags_from_text, tags_to_multihot
 
@@ -251,6 +257,27 @@ class HuesV2ModelTests(unittest.TestCase):
         self.assertEqual(seq_std.tolist(), seq_spec.tolist())
         self.assertEqual(info_std["spec_drafted"], 0)
         self.assertGreater(info_spec["spec_drafted"], 0)
+
+        seq_std_rp, _ = model.generate(
+            prompt,
+            max_new_tokens=10,
+            temperature=0.0,
+            repetition_penalty=1.25,
+            frequency_penalty=0.70,
+            speculative=False,
+            eos_id=None,
+        )
+        seq_spec_rp, _ = model.generate(
+            prompt,
+            max_new_tokens=10,
+            temperature=0.0,
+            repetition_penalty=1.25,
+            frequency_penalty=0.70,
+            speculative=True,
+            draft_steps=2,
+            eos_id=None,
+        )
+        self.assertEqual(seq_std_rp.tolist(), seq_spec_rp.tolist())
 
     def test_sleep_3phase_eval_rollback_growth_and_checkpoint_roundtrip(self):
         from hues_v2 import (
