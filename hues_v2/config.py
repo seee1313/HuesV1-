@@ -13,7 +13,7 @@ class HuesV2Config:
     d_emb: int = 512
     max_seq_len: int = 2048
 
-    # Part 1: Brainstem (compact recurrent planner)
+    # Part 1: Associative & Tag-Guided Brainstem (NO text vocab softmax)
     d_stem: int = 512
     stem_heads: int = 8
     stem_kv_heads: int = 2
@@ -23,11 +23,11 @@ class HuesV2Config:
     stem_coda_layers: int = 2
     stem_max_loops: int = 4
     stem_bptt_loops: int = 2
-    stem_mtp_steps: int = 2
+    num_tags: int = 64
     latent_cot_steps: int = 4
     mor_exit_threshold: float = 0.85
 
-    # Part 2: Cortex (sparse MoE + Engram + Titans LTM)
+    # Part 2: Cortex (sparse MoE + Engram + Titans LTM + Cortex MTP)
     d_cortex: int = 768
     cortex_layers: int = 12
     cortex_heads: int = 12
@@ -36,7 +36,9 @@ class HuesV2Config:
     cortex_n_experts: int = 22
     cortex_expert_d_ff: int = 512
     cortex_top_k: int = 2
+    cortex_mtp_steps: int = 2
     moe_bias_lr: float = 1e-3
+    tag_prior_scale: float = 0.5
 
     # Conditional Memory (Engram)
     engram_layers: tuple[int, ...] = (2, 7)
@@ -62,6 +64,8 @@ class HuesV2Config:
 
         if self.vocab_size < 256:
             raise ValueError("vocab_size must be >= 256 for byte-level BPE")
+        if self.num_tags < 16:
+            raise ValueError("num_tags must be >= 16 to cover core anchor tags")
         if self.d_stem % self.stem_heads != 0:
             raise ValueError("d_stem must be divisible by stem_heads")
         if self.stem_heads % self.stem_kv_heads != 0:
@@ -83,8 +87,44 @@ class HuesV2Config:
 
     @classmethod
     def prototype_500m(cls) -> "HuesV2Config":
-        """Target ~508M architecture for Ryzen 5 7430U + 16GB DDR4."""
+        """Target ~511M architecture for Ryzen 5 7430U + 16GB DDR4."""
         return cls()
+
+    @classmethod
+    def small_30m(cls) -> "HuesV2Config":
+        """~30M realistic validation preset for rapid CPU pretraining experiments."""
+        return cls(
+            vocab_size=8192,
+            d_emb=256,
+            max_seq_len=512,
+            d_stem=256,
+            stem_heads=4,
+            stem_kv_heads=2,
+            stem_d_ff=640,
+            stem_prelude_layers=1,
+            stem_core_layers=2,
+            stem_coda_layers=1,
+            stem_max_loops=3,
+            stem_bptt_loops=2,
+            num_tags=64,
+            latent_cot_steps=3,
+            d_cortex=384,
+            cortex_layers=6,
+            cortex_heads=6,
+            cortex_kv_heads=2,
+            cortex_shared_d_ff=512,
+            cortex_n_experts=12,
+            cortex_expert_d_ff=256,
+            cortex_top_k=2,
+            cortex_mtp_steps=2,
+            engram_layers=(1, 4),
+            engram_slots=16384,
+            engram_dim=128,
+            engram_conv_kernel=4,
+            titans_layers=(3,),
+            titans_dim=192,
+            titans_ff=384,
+        )
 
     @classmethod
     def scale_1b(cls) -> "HuesV2Config":
@@ -105,7 +145,7 @@ class HuesV2Config:
 
     @classmethod
     def tiny_debug(cls) -> "HuesV2Config":
-        """Fast ~2M-4M configuration for unit tests and local CPU smoke runs."""
+        """Fast ~1M-3M configuration for unit tests and quick smoke checks."""
         return cls(
             vocab_size=512,
             d_emb=64,
@@ -119,7 +159,7 @@ class HuesV2Config:
             stem_coda_layers=1,
             stem_max_loops=3,
             stem_bptt_loops=2,
-            stem_mtp_steps=2,
+            num_tags=32,
             latent_cot_steps=2,
             d_cortex=96,
             cortex_layers=3,
@@ -129,6 +169,7 @@ class HuesV2Config:
             cortex_n_experts=6,
             cortex_expert_d_ff=96,
             cortex_top_k=2,
+            cortex_mtp_steps=2,
             engram_layers=(1,),
             engram_slots=512,
             engram_dim=32,

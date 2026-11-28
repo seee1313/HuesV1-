@@ -1,4 +1,4 @@
-"""Part 2: HuesV2 Cortex (GQA + DeepSeekMoE Aux-Loss-Free + Engram + Titans LTM)."""
+"""Part 2: HuesV2 Cortex (GQA + Tag-Guided DeepSeekMoE + Engram + Titans LTM + Cortex MTP)."""
 
 from dataclasses import dataclass
 import math
@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from .config import HuesV2Config
 from .engram import EngramMemory
-from .layers import GroupedQueryAttention, RMSNorm, SwiGLU
+from .layers import GroupedQueryAttention, OuroTransformerBlock, RMSNorm, SwiGLU
 from .titans import TitansLTM, TitansState
 
 
@@ -16,6 +16,7 @@ from .titans import TitansLTM, TitansState
 class CortexOutput:
     logits: torch.Tensor
     hidden: torch.Tensor
+    mtp_logits: list[torch.Tensor] | None = None
     kv_caches: list | None = None
     titans_states: dict[int, TitansState] | None = None
     expert_loads: list[torch.Tensor] | None = None
@@ -24,9 +25,9 @@ class CortexOutput:
 
 class DeepSeekMoELayer(nn.Module):
     """
-    Fine-grained Mixture-of-Experts with 1 always-active Shared Expert
-    and Aux-Loss-Free bias load balancing (DeepSeek-V3 style).
-    Supports Phase-3 Residual SVD Mitosis to add specialized experts on demand.
+    Fine-grained Mixture-of-Experts with 1 always-active Shared Expert,
+    Aux-Loss-Free bias load balancing (DeepSeek-V3 style), and optional
+    Brainstem Tag Router Prior for domain-guided expert selection.
     """
 
     def __init__(
@@ -35,16 +36,20 @@ class DeepSeekMoELayer(nn.Module):
         shared_d_ff: int,
         n_experts: int,
         expert_d_ff: int,
+        num_tags: int = 64,
         top_k: int = 2,
         bias_lr: float = 1e-3,
+        tag_prior_scale: float = 0.5,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.shared_d_ff = shared_d_ff
         self.n_experts = n_experts
         self.expert_d_ff = expert_d_ff
+        self.num_tags = num_tags
         self.top_k = top_k
         self.bias_lr = bias_lr
+        self.tag_prior_scale = tag_prior_scale
 
         self.shared_expert = SwiGLU(d_model, shared_d_ff)
         self.experts = nn.ModuleList(
@@ -52,6 +57,9 @@ class DeepSeekMoELayer(nn.Module):
         )
         self.router = nn.Linear(d_model, n_experts, bias=False)
         nn.init.orthogonal_(self.router.weight)
+
+        self.tag_prior_proj = nn.Linear(num_tags, n_experts, bias=False)
+        nn.init.normal_(self.tag_prior_proj.weight, std=0.01)
 
         self.register_buffer("expert_bias", torch.zeros(n_experts))
         self.register_buffer(
@@ -61,30 +69,39 @@ class DeepSeekMoELayer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        tag_prior: torch.Tensor | None = None,
         update_balance_bias: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
         bsz, seq_len, dim = x.shape
-        x_flat = x.reshape(-1, dim)  # [N, D]
+        x_flat = x.reshape(-1, dim)
         n_tokens = x_flat.shape[0]
 
         shared_out = self.shared_expert(x_flat)
 
-        # Pure routing probabilities for weighting; biased scores ONLY for top-k choice
         logits = self.router(x_flat).float()
         raw_probs = F.softmax(logits, dim=-1)
         biased_scores = raw_probs + self.expert_bias.unsqueeze(0)
 
-        k = min(self.top_k, self.n_experts)
-        _, top_idx = torch.topk(biased_scores, k=k, dim=-1)  # [N, k]
+        if tag_prior is not None:
+            if tag_prior.shape[1] == 1 and seq_len > 1:
+                tp = tag_prior.expand(bsz, seq_len, self.num_tags)
+            else:
+                tp = tag_prior
+            tp_flat = tp.reshape(-1, self.num_tags)
+            prior_shift = self.tag_prior_scale * torch.tanh(
+                self.tag_prior_proj(tp_flat).float()
+            )
+            biased_scores = biased_scores + prior_shift
 
-        # Weight using unbiased scores
+        k = min(self.top_k, self.n_experts)
+        _, top_idx = torch.topk(biased_scores, k=k, dim=-1)
+
         top_weights = raw_probs.gather(1, top_idx)
         top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
         routed_out = torch.zeros_like(x_flat)
         counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
 
-        # Dispatch only active experts (CPU-friendly sparse execution)
         active_experts = torch.nonzero(counts > 0, as_tuple=False).flatten().tolist()
         for exp_id in active_experts:
             token_mask, rank_idx = torch.where(top_idx == exp_id)
@@ -98,7 +115,6 @@ class DeepSeekMoELayer(nn.Module):
         if update_balance_bias and n_tokens > 0:
             self.update_load_balance_bias(counts)
 
-        # Normalized routing entropy (1.0 = uniform, 0.0 = collapsed to 1 expert)
         load_dist = counts / counts.sum().clamp(min=1.0)
         nz = load_dist[load_dist > 0]
         entropy = float(-(nz * nz.log()).sum().item() / max(1e-6, math.log(self.n_experts)))
@@ -110,7 +126,6 @@ class DeepSeekMoELayer(nn.Module):
     def update_load_balance_bias(self, counts: torch.Tensor) -> None:
         total = counts.sum().clamp(min=1.0)
         target = total / float(self.n_experts)
-        # Aux-loss-free update: nudge overloaded experts down, underloaded up
         delta = torch.sign(target - counts) * self.bias_lr
         self.expert_bias.add_(delta)
         self.expert_bias.sub_(self.expert_bias.mean())
@@ -126,9 +141,8 @@ class DeepSeekMoELayer(nn.Module):
     ) -> int:
         """
         Phase-3 Residual SVD Mitosis:
-        Adds 1 new fine-grained expert initialized from SVD principal directions of
-        residual error samples (or orthogonal complement to existing router weights),
-        without scrambling existing experts.
+        Adds 1 new expert initialized from SVD principal directions of residual errors
+        (or orthogonal complement to existing router directions) without scrambling old experts.
         """
         device = self.router.weight.device
         dtype = self.router.weight.dtype
@@ -138,14 +152,12 @@ class DeepSeekMoELayer(nn.Module):
             mat = residual_samples.detach().float().reshape(-1, self.d_model)
             mat = mat - mat.mean(dim=0, keepdim=True)
             _, _, vh = torch.linalg.svd(mat, full_matrices=False)
-            # Use top residual directions for router & expert projection
             r_dir = F.normalize(vh[0:1], dim=-1)
             k_basis = min(self.expert_d_ff, vh.shape[0])
             new_exp.w_gate.weight[:k_basis].copy_(vh[:k_basis].to(dtype) * 0.05)
             new_exp.w_up.weight[:k_basis].copy_(vh[:k_basis].to(dtype) * 0.05)
             new_exp.w_down.weight[:, :k_basis].copy_(vh[:k_basis].t().to(dtype) * 0.03)
         else:
-            # Find direction most orthogonal to current router rows
             w_norm = F.normalize(self.router.weight.float(), dim=-1)
             cand = F.normalize(torch.randn(8, self.d_model, device=device), dim=-1)
             sim = (cand @ w_norm.t()).abs().max(dim=-1).values
@@ -162,6 +174,13 @@ class DeepSeekMoELayer(nn.Module):
         new_router.weight[:old_n].copy_(self.router.weight)
         new_router.weight[old_n:].copy_(r_dir.to(dtype))
         self.router = new_router
+
+        new_tag_proj = nn.Linear(self.num_tags, self.n_experts, bias=False).to(
+            device=device, dtype=dtype
+        )
+        nn.init.normal_(new_tag_proj.weight, std=0.01)
+        new_tag_proj.weight[:old_n].copy_(self.tag_prior_proj.weight)
+        self.tag_prior_proj = new_tag_proj
 
         new_bias = torch.zeros(self.n_experts, device=device, dtype=self.expert_bias.dtype)
         new_bias[:old_n].copy_(self.expert_bias)
@@ -222,8 +241,10 @@ class HuesV2CortexLayer(nn.Module):
             shared_d_ff=cfg.cortex_shared_d_ff,
             n_experts=cfg.cortex_n_experts,
             expert_d_ff=cfg.cortex_expert_d_ff,
+            num_tags=cfg.num_tags,
             top_k=cfg.cortex_top_k,
             bias_lr=cfg.moe_bias_lr,
+            tag_prior_scale=cfg.tag_prior_scale,
         )
 
     def forward(
@@ -231,6 +252,7 @@ class HuesV2CortexLayer(nn.Module):
         x: torch.Tensor,
         token_ids: torch.Tensor | None = None,
         prev_tokens: torch.Tensor | None = None,
+        tag_prior: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
         key_padding_mask: torch.Tensor | None = None,
@@ -263,7 +285,9 @@ class HuesV2CortexLayer(nn.Module):
             x = x + mem_out
 
         moe_out, counts, entropy = self.moe(
-            self.moe_norm(x), update_balance_bias=update_moe_bias
+            self.moe_norm(x),
+            tag_prior=tag_prior,
+            update_balance_bias=update_moe_bias,
         )
         x = x + moe_out
         return x, next_kv, next_titans, counts, entropy
@@ -271,8 +295,8 @@ class HuesV2CortexLayer(nn.Module):
 
 class HuesV2Cortex(nn.Module):
     """
-    Large sparse Cortex (~463.6M in 500M preset):
-    12 layers of GQA + DeepSeekMoE + O(1) Engram memory + Titans Neural LTM.
+    Large sparse Cortex (~469.3M in 500M preset):
+    12 layers of GQA + Tag-Guided DeepSeekMoE + O(1) Engram + Titans LTM + Cortex MTP.
     """
 
     def __init__(self, cfg: HuesV2Config) -> None:
@@ -295,6 +319,20 @@ class HuesV2Cortex(nn.Module):
             else nn.Linear(cfg.d_cortex, cfg.d_emb, bias=False)
         )
 
+        # Lightweight Cortex Multi-Token Prediction (MTP) for sample efficiency & Speculative Decoding
+        self.mtp_block = OuroTransformerBlock(
+            dim=cfg.d_cortex,
+            n_heads=cfg.cortex_heads,
+            n_kv_heads=cfg.cortex_kv_heads,
+            d_ff=cfg.cortex_shared_d_ff,
+            max_seq_len=cfg.max_seq_len,
+            rope_theta=cfg.rope_theta,
+            norm_eps=cfg.norm_eps,
+        )
+        self.mtp_hidden_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
+        self.mtp_emb_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
+        self.mtp_combine = nn.Linear(cfg.d_cortex * 2, cfg.d_cortex, bias=False)
+
     def init_titans_states(self) -> dict[int, TitansState]:
         states: dict[int, TitansState] = {}
         for idx, layer in enumerate(self.layers):
@@ -302,13 +340,18 @@ class HuesV2Cortex(nn.Module):
                 states[idx] = layer.titans.init_state()
         return states
 
+    def _project_logits(self, hidden: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:
+        return F.linear(self.cortex_to_emb(self.out_norm(hidden)), embed_weight)
+
     def forward(
         self,
         token_embeds: torch.Tensor,
         embed_weight: torch.Tensor,
         bridge: torch.Tensor | None = None,
+        tag_prior: torch.Tensor | None = None,
         token_ids: torch.Tensor | None = None,
         prev_tokens: torch.Tensor | None = None,
+        future_embeds: list[torch.Tensor] | None = None,
         past_kvs: list | None = None,
         use_cache: bool = False,
         key_padding_mask: torch.Tensor | None = None,
@@ -333,6 +376,7 @@ class HuesV2Cortex(nn.Module):
                 x,
                 token_ids=token_ids,
                 prev_tokens=prev_tokens,
+                tag_prior=tag_prior,
                 past_kv=pkv,
                 use_cache=use_cache,
                 key_padding_mask=key_padding_mask,
@@ -347,15 +391,68 @@ class HuesV2Cortex(nn.Module):
             loads.append(counts)
             entropies.append(ent)
 
-        normed = self.out_norm(x)
-        logits = F.linear(self.cortex_to_emb(normed), embed_weight)
+        logits = self._project_logits(x, embed_weight)
+
+        mtp_logits: list[torch.Tensor] | None = None
+        if future_embeds:
+            mtp_logits = []
+            h_mtp = x
+            for tok_emb_future in future_embeds:
+                e_proj = self.in_proj(tok_emb_future)
+                combined = self.mtp_combine(
+                    torch.cat(
+                        (self.mtp_hidden_norm(h_mtp), self.mtp_emb_norm(e_proj)),
+                        dim=-1,
+                    )
+                )
+                h_mtp, _ = self.mtp_block(
+                    combined,
+                    use_cache=False,
+                    key_padding_mask=key_padding_mask,
+                )
+                mtp_logits.append(self._project_logits(h_mtp, embed_weight))
+
         mean_entropy = sum(entropies) / max(1, len(entropies))
 
         return CortexOutput(
             logits=logits,
             hidden=x,
+            mtp_logits=mtp_logits,
             kv_caches=next_kvs,
             titans_states=next_titans or None,
             expert_loads=loads,
             router_entropy=mean_entropy,
         )
+
+    @torch.no_grad()
+    def draft_mtp(
+        self,
+        last_hidden: torch.Tensor,
+        cur_tok_embed: torch.Tensor,
+        embed_weight: torch.Tensor,
+        n_draft: int = 2,
+    ) -> list[int]:
+        """
+        Fast multi-token draft from Cortex's single MTP block (no full 12-layer MoE traversal).
+        last_hidden: [1, 1, d_cortex] hidden state after consuming the previous token
+        cur_tok_embed: [1, 1, d_emb] embedding of the current unverified token
+        """
+        drafts: list[int] = []
+        h_mtp = last_hidden
+        tok_emb = cur_tok_embed
+        for _ in range(n_draft):
+            e_proj = self.in_proj(tok_emb)
+            combined = self.mtp_combine(
+                torch.cat(
+                    (self.mtp_hidden_norm(h_mtp), self.mtp_emb_norm(e_proj)),
+                    dim=-1,
+                )
+            )
+            h_mtp, _ = self.mtp_block(combined, use_cache=False)
+            logits = self._project_logits(h_mtp, embed_weight)[:, -1, :]
+            tok = int(torch.argmax(logits, dim=-1).item())
+            drafts.append(tok)
+            tok_emb = F.embedding(
+                torch.tensor([[tok]], device=last_hidden.device), embed_weight
+            )
+        return drafts

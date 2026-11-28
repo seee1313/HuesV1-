@@ -46,21 +46,27 @@ python -m py_compile HuesV1Pro.py hues_v2/*.py tests/*.py
 
 ## HuesV2 (следующее поколение, в разработке)
 
-Проектная спецификация новой архитектуры (~508M параметров под CPU/16 ГБ DDR4) описана в [`ARCHITECTURE_V2.md`](ARCHITECTURE_V2.md), а каркас V2.0 находится в пакете `hues_v2/`:
+Проектная спецификация новой архитектуры (`511.56M` параметров под CPU/16 ГБ DDR4 + проверочный пресет `small` на `42.98M`) описана в [`ARCHITECTURE_V2.md`](ARCHITECTURE_V2.md), а реализация находится в пакете `hues_v2/`:
 
 - `hues_v2/tokenizer.py` — lossless Byte-level BPE (`32k`, без `<unk>`);
-- `hues_v2/stem.py` — Ствол мозга (`Prelude + Recurrent Core (MoR) + Coda + Coconut CoT + MTP + Bridge`);
-- `hues_v2/cortex.py` — Большая Кора (`GQA + DeepSeekMoE` с Aux-Loss-Free балансировкой + `Residual SVD` ростом);
+- `hues_v2/tags.py` — 16 базовых якорных тегов (`#rust`, `#huesos`, `#russian`, ...) + 48 латентных;
+- `hues_v2/stem.py` — невербальный Ствол мозга (`Prelude + Recurrent Core (MoR) + Coda + Coconut-ассоциации + 64 тега + Bridge`, без текстового словаря);
+- `hues_v2/cortex.py` — Большая Кора (`GQA + Tag-Guided DeepSeekMoE` с Aux-Loss-Free балансировкой + `Residual SVD` ростом + лёгкий `Cortex-MTP` для Speculative Decoding);
 - `hues_v2/engram.py` и `hues_v2/titans.py` — условная память O(1) (*Engram*) и онлайн-нейропамять по удивлению (*Titans LTM*);
 - `hues_v2/apollo.py` и `hues_v2/sleep.py` — экономный оптимизатор *APOLLO* и 3-фазный сон с *Replay*, дедупликацией в SQLite/`zlib` и *Eval-гейтом* с откатом;
-- `hues_v2/data_huesos.py` — фильтрация и структурная нарезка корпуса `HuesOS` без `third_party/` и табличного шума.
+- `hues_v2/data_huesos.py` — фильтрация и структурная нарезка корпуса `HuesOS` без `third_party/` и табличного шума;
+- `hues_v2/trainer.py` и `hues_v2/chat.py` — потоковый тренировочный цикл с `Cosine LR + Val PPL` и интерактивный терминал (`/tags`, `/teach`, `/feed`, `/sleep`, `/stats`).
 
 Быстрые команды:
 
 ```bash
+python -m hues_v2 budget --preset small
 python -m hues_v2 budget --preset 500m
 python -m hues_v2 smoke
 python -m hues_v2 prepare-huesos /path/to/HuesOS --out huesos_corpus.jsonl
+python -m hues_v2 train-tok huesos_corpus.jsonl --out hues_v2_tokenizer.json --vocab-size 8192
+python -m hues_v2 train huesos_corpus.jsonl --preset small --tok hues_v2_tokenizer.json --out hues_v2_small.pt --steps 200 --bf16
+python -m hues_v2 chat --preset small --ckpt hues_v2_small.pt --tok hues_v2_tokenizer.json
 ```
 
 ## Безопасность и сохранения

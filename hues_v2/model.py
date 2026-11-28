@@ -1,4 +1,4 @@
-"""Full HuesV2 two-stage architecture: Brainstem + Large Sparse Cortex + Speculative Decoding."""
+"""Full HuesV2 two-stage architecture: Associative Brainstem + Sparse Cortex + MTP Speculative Decoding."""
 
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from .config import HuesV2Config
 from .cortex import CortexOutput, HuesV2Cortex
 from .stem import HuesV2Brainstem, StemOutput
+from .tags import CORE_TAGS, format_top_tags
 from .titans import TitansState
 
 
@@ -16,8 +17,8 @@ class HuesV2Model(nn.Module):
     """
     HuesV2 hybrid architecture:
     - Shared factorized Byte-BPE embedding
-    - Brainstem (looped MoR + Coconut CoT + MTP + Cortex Bridge)
-    - Cortex (GQA + DeepSeekMoE Aux-Loss-Free + Engram O(1) memory + Titans LTM)
+    - Associative & Tag-Guided Brainstem (no text vocabulary head)
+    - Sparse Cortex (GQA + Tag-Guided DeepSeekMoE + Engram + Titans LTM + Cortex MTP)
     """
 
     def __init__(self, cfg: HuesV2Config) -> None:
@@ -33,6 +34,7 @@ class HuesV2Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         targets: torch.Tensor | None = None,
+        tag_targets: torch.Tensor | None = None,
         pad_id: int = 0,
         stem_loops: int | None = None,
         titans_states: dict[int, TitansState] | None = None,
@@ -42,9 +44,9 @@ class HuesV2Model(nn.Module):
         token_embeds = self.embed(input_ids)
         seq_len = input_ids.shape[1]
 
-        # Prepare future embeddings for Stem Multi-Token Prediction (MTP)
+        # Future shifted embeddings for Cortex Multi-Token Prediction (MTP)
         future_embeds: list[torch.Tensor] = []
-        max_mtp = max(0, self.cfg.stem_mtp_steps - 1)
+        max_mtp = max(0, self.cfg.cortex_mtp_steps - 1)
         if targets is not None and max_mtp > 0 and seq_len > 1:
             for offset in range(1, max_mtp + 1):
                 if seq_len <= offset:
@@ -57,9 +59,7 @@ class HuesV2Model(nn.Module):
 
         stem_out: StemOutput = self.stem(
             token_embeds,
-            self.embed.weight,
             num_loops=stem_loops,
-            future_embeds=future_embeds or None,
             key_padding_mask=key_padding_mask,
         )
 
@@ -67,7 +67,9 @@ class HuesV2Model(nn.Module):
             token_embeds,
             self.embed.weight,
             bridge=stem_out.bridge,
+            tag_prior=stem_out.tag_probs,
             token_ids=input_ids,
+            future_embeds=future_embeds or None,
             key_padding_mask=key_padding_mask,
             titans_states=titans_states,
             update_titans=update_titans,
@@ -76,7 +78,9 @@ class HuesV2Model(nn.Module):
 
         result: dict = {
             "logits": cortex_out.logits,
-            "stem_logits": stem_out.logits,
+            "tag_logits": stem_out.tag_logits,
+            "tag_probs": stem_out.tag_probs,
+            "assoc_query": stem_out.assoc_query,
             "stem_loops": stem_out.loops_used,
             "router_entropy": cortex_out.router_entropy,
             "expert_loads": cortex_out.expert_loads,
@@ -91,15 +95,10 @@ class HuesV2Model(nn.Module):
                 targets.reshape(-1),
                 ignore_index=pad_id,
             )
-            stem_loss = F.cross_entropy(
-                stem_out.logits.reshape(-1, vocab_sz),
-                targets.reshape(-1),
-                ignore_index=pad_id,
-            )
 
             mtp_loss = cortex_loss.new_zeros(())
-            if stem_out.mtp_logits:
-                for step_i, m_logits in enumerate(stem_out.mtp_logits, start=1):
+            if cortex_out.mtp_logits:
+                for step_i, m_logits in enumerate(cortex_out.mtp_logits, start=1):
                     if seq_len <= step_i:
                         continue
                     t_shifted = targets[:, step_i:].reshape(-1)
@@ -107,17 +106,61 @@ class HuesV2Model(nn.Module):
                     mtp_loss = mtp_loss + F.cross_entropy(
                         l_shifted, t_shifted, ignore_index=pad_id
                     )
-                mtp_loss = mtp_loss / max(1, len(stem_out.mtp_logits))
+                mtp_loss = mtp_loss / max(1, len(cortex_out.mtp_logits))
+
+            tag_loss = cortex_loss.new_zeros(())
+            if tag_targets is not None:
+                n_anchor = min(len(CORE_TAGS), self.cfg.num_tags)
+                if tag_targets.ndim == 2:
+                    # Sequence-level tag target [B, num_tags] supervised at final non-pad position
+                    if key_padding_mask is not None:
+                        lengths = key_padding_mask.long().sum(dim=1).clamp(min=1) - 1
+                        b_idx = torch.arange(input_ids.shape[0], device=input_ids.device)
+                        pred_tag_logits = stem_out.tag_logits[b_idx, lengths, :n_anchor]
+                    else:
+                        pred_tag_logits = stem_out.tag_logits[:, -1, :n_anchor]
+                    tgt_anchor = tag_targets[:, :n_anchor].to(pred_tag_logits.dtype)
+                else:
+                    pred_tag_logits = stem_out.tag_logits[..., :n_anchor]
+                    tgt_anchor = tag_targets[..., :n_anchor].to(pred_tag_logits.dtype)
+                tag_loss = F.binary_cross_entropy_with_logits(pred_tag_logits, tgt_anchor)
 
             ponder = stem_out.ponder_loss if stem_out.ponder_loss is not None else 0.0
-            total_loss = cortex_loss + 0.35 * stem_loss + 0.25 * mtp_loss + 0.01 * ponder
+            total_loss = cortex_loss + 0.25 * mtp_loss + 0.20 * tag_loss + 0.01 * ponder
 
             result["loss"] = total_loss
             result["cortex_loss"] = cortex_loss
-            result["stem_loss"] = stem_loss
             result["mtp_loss"] = mtp_loss
+            result["tag_loss"] = tag_loss
 
         return result
+
+    @torch.no_grad()
+    def analyze_prompt(
+        self,
+        prompt_ids: torch.Tensor,
+        latent_steps: int | None = None,
+    ) -> dict:
+        """Run Brainstem associative + tag planning without generating text."""
+        was_training = self.training
+        self.eval()
+        try:
+            prompt_embeds = self.embed(prompt_ids)
+            thought_bridges, stem_out = self.stem.think_associations(
+                prompt_embeds, n_thoughts=latent_steps
+            )
+            tag_probs = stem_out.tag_probs[:, -1:, :]
+            return {
+                "thought_bridges": thought_bridges,
+                "prompt_bridge": stem_out.bridge[:, : prompt_ids.shape[1], :],
+                "tag_probs": tag_probs,
+                "top_tags": format_top_tags(tag_probs[0, 0], top_k=5),
+                "assoc_query": stem_out.assoc_query[:, -1, :],
+                "loops_used": stem_out.loops_used,
+            }
+        finally:
+            if was_training:
+                self.train()
 
     @torch.no_grad()
     def _prefill_with_stem_bridge(
@@ -126,16 +169,11 @@ class HuesV2Model(nn.Module):
         latent_steps: int | None = None,
         titans_states: dict[int, TitansState] | None = None,
         update_titans: bool = False,
-    ) -> tuple[CortexOutput, dict[int, TitansState] | None]:
+    ) -> tuple[CortexOutput, dict[int, TitansState] | None, dict]:
+        analysis = self.analyze_prompt(prompt_ids, latent_steps=latent_steps)
         prompt_embeds = self.embed(prompt_ids)
-        t_prompt = prompt_ids.shape[1]
-
-        _, thought_bridges, stem_out = self.stem.think_latents(
-            prompt_embeds,
-            self.embed.weight,
-            n_thoughts=latent_steps,
-        )
-        bridge = stem_out.bridge[:, :t_prompt, :].clone()
+        bridge = analysis["prompt_bridge"].clone()
+        thought_bridges = analysis["thought_bridges"]
         if thought_bridges.numel() > 0:
             bridge[:, -1:, :] = bridge[:, -1:, :] + 0.5 * thought_bridges.mean(
                 dim=1, keepdim=True
@@ -145,13 +183,14 @@ class HuesV2Model(nn.Module):
             prompt_embeds,
             self.embed.weight,
             bridge=bridge,
+            tag_prior=analysis["tag_probs"],
             token_ids=prompt_ids,
             use_cache=True,
             titans_states=titans_states,
             update_titans=update_titans,
             update_moe_bias=False,
         )
-        return cortex_out, cortex_out.titans_states
+        return cortex_out, cortex_out.titans_states, analysis
 
     @torch.no_grad()
     def generate(
@@ -163,13 +202,14 @@ class HuesV2Model(nn.Module):
         eos_id: int | None = 2,
         latent_steps: int | None = None,
         speculative: bool = True,
-        draft_steps: int = 3,
+        draft_steps: int = 2,
         titans_states: dict[int, TitansState] | None = None,
         update_titans: bool = False,
-    ) -> tuple[torch.Tensor, dict[int, TitansState] | None]:
+        return_info: bool = False,
+    ):
         """
-        Autoregressive decoding with Cortex KV-cache and optional Stem->Cortex Speculative Decoding.
-        Note: for temperature == 0.0 (greedy), speculative=True guarantees identical output to speculative=False.
+        Autoregressive decoding guided by Brainstem tags & associations, with Cortex KV-cache
+        and Cortex-MTP Speculative Decoding.
         """
         if prompt_ids.shape[0] != 1:
             raise ValueError("generate() currently expects batch_size=1")
@@ -177,13 +217,15 @@ class HuesV2Model(nn.Module):
         self.eval()
 
         try:
-            prefill_out, cur_titans = self._prefill_with_stem_bridge(
+            prefill_out, cur_titans, analysis = self._prefill_with_stem_bridge(
                 prompt_ids,
                 latent_steps=latent_steps,
                 titans_states=titans_states,
                 update_titans=update_titans,
             )
             kv_caches = prefill_out.kv_caches
+            tag_prior = analysis["tag_probs"]  # [1, 1, num_tags]
+            last_hidden = prefill_out.hidden[:, -1:, :]
             first_tok = self._sample_from_logits(
                 prefill_out.logits[:, -1, :], temperature=temperature, top_k=top_k
             )
@@ -192,20 +234,28 @@ class HuesV2Model(nn.Module):
             all_tokens = torch.cat(
                 (prompt_ids, torch.tensor([[first_tok]], device=prompt_ids.device)), dim=1
             )
+            spec_accepted = 0
+            spec_drafted = 0
 
             if eos_id is not None and first_tok == eos_id:
-                return all_tokens, cur_titans
+                info = {
+                    "top_tags": analysis["top_tags"],
+                    "loops_used": analysis["loops_used"],
+                    "spec_accepted": 0,
+                    "spec_drafted": 0,
+                }
+                return (all_tokens, cur_titans, info) if return_info else (all_tokens, cur_titans)
 
             while len(generated) < max_new_tokens:
                 cur_tok = all_tokens[:, -1:]
                 prev_toks = all_tokens[:, :-1]
 
                 if not speculative or draft_steps < 1 or temperature > 0.0:
-                    # Standard single-token cached Cortex step
                     step_out = self.cortex(
                         self.embed(cur_tok),
                         self.embed.weight,
                         bridge=None,
+                        tag_prior=tag_prior,
                         token_ids=cur_tok,
                         prev_tokens=prev_toks,
                         past_kvs=kv_caches,
@@ -216,6 +266,7 @@ class HuesV2Model(nn.Module):
                     )
                     kv_caches = step_out.kv_caches
                     cur_titans = step_out.titans_states
+                    last_hidden = step_out.hidden[:, -1:, :]
                     nxt = self._sample_from_logits(
                         step_out.logits[:, -1, :],
                         temperature=temperature,
@@ -229,16 +280,15 @@ class HuesV2Model(nn.Module):
                     if eos_id is not None and nxt == eos_id:
                         break
                 else:
-                    # Speculative Decoding (greedy exact): Stem drafts K tokens, Cortex verifies in 1 batch
                     remaining_budget = max_new_tokens - len(generated)
                     k_draft = min(draft_steps, remaining_budget)
-                    ctx_tail = all_tokens[:, -min(64, all_tokens.shape[1]) :]
-                    drafted = self.stem.draft_tokens(
-                        self.embed(ctx_tail),
+                    drafted = self.cortex.draft_mtp(
+                        last_hidden,
+                        self.embed(cur_tok),
                         self.embed.weight,
                         n_draft=k_draft,
-                        temperature=0.0,
                     )
+                    spec_drafted += len(drafted)
 
                     verify_ids = torch.tensor(
                         [[int(cur_tok.item()), *drafted]],
@@ -250,6 +300,7 @@ class HuesV2Model(nn.Module):
                         self.embed(verify_ids),
                         self.embed.weight,
                         bridge=None,
+                        tag_prior=tag_prior,
                         token_ids=verify_ids,
                         prev_tokens=prev_toks,
                         past_kvs=kv_caches,
@@ -265,13 +316,14 @@ class HuesV2Model(nn.Module):
                     for i, d_tok in enumerate(drafted):
                         c_tok = int(torch.argmax(verify_out.logits[:, i, :], dim=-1).item())
                         accepted.append(c_tok)
+                        if c_tok == d_tok:
+                            spec_accepted += 1
                         if eos_id is not None and c_tok == eos_id:
                             hit_eos = True
                             break
                         if c_tok != d_tok:
                             break
                     else:
-                        # All k_draft tokens matched! Bonus token from final verify position
                         if len(generated) + len(accepted) < max_new_tokens:
                             bonus = int(
                                 torch.argmax(verify_out.logits[:, len(drafted), :], dim=-1).item()
@@ -280,26 +332,29 @@ class HuesV2Model(nn.Module):
                             if eos_id is not None and bonus == eos_id:
                                 hit_eos = True
 
-                    # Keep KV entries corresponding to tokens fed as inputs so far:
-                    # before next loop iteration, last accepted token hasn't been consumed by Cortex yet
-                    # unless all draft tokens were consumed and bonus was emitted (then last consumed is drafted[-1])
                     n_acc = len(accepted)
-                    # Tokens processed in verify_ids: [cur_tok, drafted[0], ..., drafted[k-1]]
-                    # Tokens that stay in KV cache before next step's cur_tok (= accepted[-1]):
-                    # We consumed cur_tok + accepted[:-1] = n_acc positions!
                     keep_kv_len = past_len + n_acc
                     kv_caches = [
                         (k[:, :, :keep_kv_len, :], v[:, :, :keep_kv_len, :])
                         for (k, v) in verify_out.kv_caches
                     ]
+                    last_hidden = verify_out.hidden[:, n_acc - 1 : n_acc, :]
 
                     generated.extend(accepted)
-                    acc_tensor = torch.tensor([accepted], device=prompt_ids.device, dtype=torch.long)
+                    acc_tensor = torch.tensor(
+                        [accepted], device=prompt_ids.device, dtype=torch.long
+                    )
                     all_tokens = torch.cat((all_tokens, acc_tensor), dim=1)
                     if hit_eos:
                         break
 
-            return all_tokens, cur_titans
+            info = {
+                "top_tags": analysis["top_tags"],
+                "loops_used": analysis["loops_used"],
+                "spec_accepted": spec_accepted,
+                "spec_drafted": spec_drafted,
+            }
+            return (all_tokens, cur_titans, info) if return_info else (all_tokens, cur_titans)
         finally:
             if was_training:
                 self.train()
@@ -338,22 +393,25 @@ class HuesV2Model(nn.Module):
             cortex_shared_params += sum(
                 p.numel() for p in layer.moe.shared_expert.parameters()
             ) + sum(p.numel() for p in layer.moe_norm.parameters())
-            layer_routed = sum(p.numel() for p in layer.moe.experts.parameters()) + sum(
-                p.numel() for p in layer.moe.router.parameters()
+            layer_routed = (
+                sum(p.numel() for p in layer.moe.experts.parameters())
+                + sum(p.numel() for p in layer.moe.router.parameters())
+                + sum(p.numel() for p in layer.moe.tag_prior_proj.parameters())
             )
             moe_routed_params += layer_routed
             k = min(layer.moe.top_k, len(layer.moe.experts))
             if len(layer.moe.experts) > 0:
                 per_exp = sum(p.numel() for p in layer.moe.experts[0].parameters())
-                moe_active_routed += k * per_exp + sum(
-                    p.numel() for p in layer.moe.router.parameters()
+                moe_active_routed += (
+                    k * per_exp
+                    + sum(p.numel() for p in layer.moe.router.parameters())
+                    + sum(p.numel() for p in layer.moe.tag_prior_proj.parameters())
                 )
             if layer.engram is not None:
                 engram_params += sum(p.numel() for p in layer.engram.parameters())
             if layer.titans is not None:
                 titans_params += sum(p.numel() for p in layer.titans.parameters())
 
-        # Active Engram per token = projections/norms/conv + tiny lookup (not entire table)
         engram_active = 0
         for layer in self.cortex.layers:
             if layer.engram is not None:
@@ -370,11 +428,17 @@ class HuesV2Model(nn.Module):
                     + 4 * layer.engram.d_engram
                 )
 
+        cortex_mtp_params = (
+            sum(p.numel() for p in self.cortex.mtp_block.parameters())
+            + sum(p.numel() for p in self.cortex.mtp_hidden_norm.parameters())
+            + sum(p.numel() for p in self.cortex.mtp_emb_norm.parameters())
+            + sum(p.numel() for p in self.cortex.mtp_combine.parameters())
+        )
         cortex_head_params = (
             sum(p.numel() for p in self.cortex.in_proj.parameters())
             + sum(p.numel() for p in self.cortex.out_norm.parameters())
             + sum(p.numel() for p in self.cortex.cortex_to_emb.parameters())
-            + 1  # bridge_gate
+            + 1
         )
         active_cortex_step = (
             emb_params
@@ -384,6 +448,7 @@ class HuesV2Model(nn.Module):
             + engram_active
             + titans_params
             + cortex_head_params
+            + cortex_mtp_params
         )
         active_stem_plus_cortex = active_cortex_step + stem_params
 
@@ -395,6 +460,7 @@ class HuesV2Model(nn.Module):
             "cortex_attn": cortex_attn_params,
             "cortex_shared": cortex_shared_params,
             "cortex_moe_routed": moe_routed_params,
+            "cortex_mtp": cortex_mtp_params,
             "engram": engram_params,
             "titans": titans_params,
             "active_cortex_step": active_cortex_step,
@@ -434,7 +500,6 @@ class HuesV2Model(nn.Module):
         cfg = HuesV2Config.from_dict(payload["config"])
         model = cls(cfg).to(map_location)
 
-        # Reconstruct any grown MoE experts or Engram overflow tables before strict load
         experts_per_layer = payload.get("experts_per_layer", [])
         for idx, target_n in enumerate(experts_per_layer):
             layer = model.cortex.layers[idx]

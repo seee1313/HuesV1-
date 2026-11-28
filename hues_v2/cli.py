@@ -1,4 +1,4 @@
-"""CLI utilities for inspecting HuesV2 budgets, running smoke runs, and preparing HuesOS data."""
+"""CLI utilities for HuesV2: budget, smoke, HuesOS corpus prep, tokenizer, training, and chat."""
 
 import argparse
 import json
@@ -7,14 +7,19 @@ from pathlib import Path
 import torch
 
 from .apollo import ApolloOptimizer
+from .chat import run_interactive_chat
 from .config import HuesV2Config
 from .data_huesos import collect_huesos_corpus
 from .model import HuesV2Model
 from .sleep import EpisodeArchive, SleepConsolidator
+from .tags import infer_tags_from_text, tags_to_multihot
 from .tokenizer import ByteBPETokenizer
+from .trainer import HuesV2Trainer, TrainConfig, load_training_samples
 
 
 def _get_preset(name: str) -> HuesV2Config:
+    if name == "small":
+        return HuesV2Config.small_30m()
     if name == "500m":
         return HuesV2Config.prototype_500m()
     if name == "1b":
@@ -26,7 +31,7 @@ def _get_preset(name: str) -> HuesV2Config:
 
 def cmd_budget(preset: str) -> None:
     cfg = _get_preset(preset)
-    # Build on PyTorch meta device so 500M/1.3B parameter breakdown uses 0 bytes of RAM
+    # Build on PyTorch meta device so 500M/1B parameter breakdown uses 0 bytes of RAM
     with torch.device("meta"):
         model = HuesV2Model(cfg)
     rep = model.parameter_report()
@@ -35,11 +40,12 @@ def cmd_budget(preset: str) -> None:
     print(f"=== HuesV2 Parameter & Memory Budget (preset={preset}) ===")
     print(f"Total parameters:          {rep['total']:,} ({tot_m:.2f}M)")
     print(f"  Shared Embedding:        {rep['embed']:,} ({rep['embed']/1e6:.2f}M)")
-    print(f"  Brainstem (non-emb):     {rep['stem']:,} ({rep['stem']/1e6:.2f}M)")
+    print(f"  Brainstem (non-verbal):  {rep['stem']:,} ({rep['stem']/1e6:.2f}M)")
     print(f"  Cortex total:            {rep['cortex']:,} ({rep['cortex']/1e6:.2f}M)")
     print(f"    Attention:             {rep['cortex_attn']:,} ({rep['cortex_attn']/1e6:.2f}M)")
     print(f"    Shared Experts:        {rep['cortex_shared']:,} ({rep['cortex_shared']/1e6:.2f}M)")
     print(f"    Routed MoE Experts:    {rep['cortex_moe_routed']:,} ({rep['cortex_moe_routed']/1e6:.2f}M)")
+    print(f"    Cortex MTP Spec Draft: {rep['cortex_mtp']:,} ({rep['cortex_mtp']/1e6:.2f}M)")
     print(f"    Engram O(1) Memory:    {rep['engram']:,} ({rep['engram']/1e6:.2f}M)")
     print(f"    Titans Neural LTM:     {rep['titans']:,} ({rep['titans']/1e6:.2f}M)")
     print(f"Active per Cortex step:    {rep['active_cortex_step']:,} ({rep['active_cortex_step']/1e6:.2f}M)")
@@ -54,8 +60,8 @@ def cmd_smoke() -> None:
     torch.set_num_threads(min(6, os.cpu_count() or 6))
     cfg = HuesV2Config.tiny_debug()
     samples = [
-        "<user> Привет, расскажи что такое HuesOS? <assistant> <think> HuesOS Rust Ring-3 </think> HuesOS это микроядерная ОС на Rust с IOMMU и HxFS v7.",
-        "<user> Как работает HxFS v7? <assistant> <think> HxFS CoW snapshots </think> HxFS v7 поддерживает Copy-on-Write снапшоты и AES-256-XTS.",
+        "<user> Привет, расскажи что такое HuesOS? <assistant> HuesOS это микроядерная ОС на Rust с IOMMU и HxFS v7.",
+        "<user> Как работает HxFS v7? <assistant> HxFS v7 поддерживает Copy-on-Write снапшоты и AES-256-XTS.",
         "// file: crates/huesos-kernel/src/main.rs\npub fn kernel_main() -> ! { loop {} }",
     ]
     tok = ByteBPETokenizer()
@@ -65,6 +71,13 @@ def cmd_smoke() -> None:
     opt = ApolloOptimizer(model.parameters(), lr=2e-3, rank=8)
 
     encoded = [tok.encode(s, add_bos=True, add_eos=True) for s in samples]
+    tag_vecs = torch.stack(
+        [
+            tags_to_multihot(infer_tags_from_text(s), num_tags=cfg.num_tags)
+            for s in samples
+        ],
+        dim=0,
+    )
     max_len = max(len(x) for x in encoded)
     batch = torch.zeros((len(encoded), max_len), dtype=torch.long)
     for i, ids in enumerate(encoded):
@@ -73,16 +86,25 @@ def cmd_smoke() -> None:
     model.train()
     for step in range(4):
         opt.zero_grad()
-        out = model(batch[:, :-1], targets=batch[:, 1:], pad_id=tok.pad_id)
+        out = model(
+            batch[:, :-1],
+            targets=batch[:, 1:],
+            tag_targets=tag_vecs,
+            pad_id=tok.pad_id,
+        )
         out["loss"].backward()
         opt.step()
         print(
             f"[step {step+1}] loss={out['loss'].item():.3f} "
             f"cortex={out['cortex_loss'].item():.3f} "
+            f"mtp={out['mtp_loss'].item():.3f} "
+            f"tag={out['tag_loss'].item():.3f} "
             f"entropy={out['router_entropy']:.3f}"
         )
 
-    sleep = SleepConsolidator(model, archive=EpisodeArchive(":memory:"), base_lr=1e-3, apollo_rank=8)
+    sleep = SleepConsolidator(
+        model, archive=EpisodeArchive(":memory:"), base_lr=1e-3, apollo_rank=8
+    )
     rep = sleep.run_sleep_cycle(
         [(samples[0], encoded[0]), (samples[1], encoded[1])],
         eval_sequences=[encoded[2]],
@@ -94,9 +116,23 @@ def cmd_smoke() -> None:
         f"rolled_back={rep.rolled_back} params={rep.total_params_before:,}->{rep.total_params_after:,}"
     )
 
-    prompt = torch.tensor([tok.encode("<user> Что такое HuesOS? <assistant>", add_bos=True)], dtype=torch.long)
-    gen_ids, _ = model.generate(prompt, max_new_tokens=16, temperature=0.0, speculative=True, eos_id=tok.eos_id)
-    print("Generated:", tok.decode(gen_ids[0].tolist(), skip_special=False))
+    prompt = torch.tensor(
+        [tok.encode("<user> Что такое HuesOS? <assistant>", add_bos=True)],
+        dtype=torch.long,
+    )
+    gen_ids, _, info = model.generate(
+        prompt,
+        max_new_tokens=16,
+        temperature=0.0,
+        speculative=True,
+        eos_id=tok.eos_id,
+        return_info=True,
+    )
+    print("Stem tags:", ", ".join(f"{t}:{p:.2f}" for t, p in info["top_tags"]))
+    print(
+        f"Speculative: {info['spec_accepted']}/{info['spec_drafted']} | Generated:",
+        tok.decode(gen_ids[0].tolist(), skip_special=False),
+    )
 
 
 def cmd_prepare_huesos(repo_path: str, out_path: str, max_chars: int) -> None:
@@ -117,12 +153,99 @@ def cmd_prepare_huesos(repo_path: str, out_path: str, max_chars: int) -> None:
     print(f"Prepared {len(chunks)} chunks (rust={rust_n}, markdown={md_n}) -> {out}")
 
 
+def cmd_train_tok(corpus_path: str, out_path: str, vocab_size: int, min_freq: int) -> None:
+    p = Path(corpus_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Corpus not found: {corpus_path}")
+
+    texts: list[str] = []
+    with p.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            if p.suffix == ".jsonl":
+                try:
+                    texts.append(str(json.loads(raw).get("text", "")))
+                except json.JSONDecodeError:
+                    texts.append(raw)
+            else:
+                texts.append(raw)
+
+    tok = ByteBPETokenizer()
+    tok.train(texts, vocab_size=vocab_size, min_frequency=min_freq)
+    tok.save(out_path)
+    print(f"Trained ByteBPETokenizer (vocab={tok.vocab_size}) on {len(texts)} docs -> {out_path}")
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    torch.set_num_threads(min(6, os.cpu_count() or 6))
+    cfg = _get_preset(args.preset)
+
+    tok_path = Path(args.tok)
+    if tok_path.exists():
+        tok = ByteBPETokenizer.load(tok_path)
+        if tok.vocab_size != cfg.vocab_size:
+            print(f"Adjusting cfg.vocab_size {cfg.vocab_size} -> {tok.vocab_size} to match {tok_path}")
+            cfg.vocab_size = tok.vocab_size
+    else:
+        tok = ByteBPETokenizer()
+        raw_lines = Path(args.corpus).read_text(encoding="utf-8", errors="ignore").splitlines()
+        tok.train(raw_lines[:2000], vocab_size=cfg.vocab_size, min_frequency=1)
+        tok.save(tok_path)
+        print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}")
+
+    if args.resume and Path(args.resume).exists():
+        model, meta = HuesV2Model.load_checkpoint(args.resume)
+        print(f"Resumed checkpoint {args.resume} (meta={meta})")
+    else:
+        model = HuesV2Model(cfg)
+        print(f"Initialized HuesV2 ({args.preset}: {model.parameter_report()['total']:,} params)")
+
+    samples = load_training_samples(
+        args.corpus,
+        tokenizer=tok,
+        num_tags=cfg.num_tags,
+        seq_len=args.seq_len,
+    )
+    print(f"Loaded {len(samples)} training chunks (seq_len<={args.seq_len})")
+
+    tcfg = TrainConfig(
+        max_steps=args.steps,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum,
+        seq_len=args.seq_len,
+        lr=args.lr,
+        apollo_rank=args.apollo_rank,
+        freeze_stem=args.freeze_stem,
+        use_bfloat16=args.bf16,
+        eval_interval=args.eval_interval,
+        save_interval=args.save_interval,
+    )
+    trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
+
+    def _log(rec: dict) -> None:
+        msg = (
+            f"[step {rec['step']:>4}] loss={rec['loss']:.3f} "
+            f"cortex={rec['cortex_loss']:.3f} ent={rec['router_entropy']:.3f}"
+        )
+        if "val_ppl" in rec:
+            msg += f" | val_loss={rec['val_loss']:.3f} val_ppl={rec['val_ppl']:.2f}"
+        print(msg)
+
+    summary = trainer.train(samples, checkpoint_path=args.out, log_fn=_log)
+    print(
+        f"Training done: {summary['steps']} steps | {summary['tokens_per_sec']:.1f} tok/s | "
+        f"loss {summary['initial_loss']:.3f} -> {summary['final_loss']:.3f} | saved -> {args.out}"
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="HuesV2 architecture CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_budget = sub.add_parser("budget", help="Print parameter & memory budget")
-    p_budget.add_argument("--preset", choices=["500m", "1b", "tiny"], default="500m")
+    p_budget.add_argument("--preset", choices=["tiny", "small", "500m", "1b"], default="500m")
 
     sub.add_parser("smoke", help="Run tiny end-to-end training + sleep + speculative decode smoke test")
 
@@ -131,6 +254,36 @@ def main(argv: list[str] | None = None) -> None:
     p_prep.add_argument("--out", default="huesos_corpus.jsonl", help="Output JSONL path")
     p_prep.add_argument("--max-chars", type=int, default=1600)
 
+    p_tok = sub.add_parser("train-tok", help="Train ByteBPETokenizer on JSONL or text corpus")
+    p_tok.add_argument("corpus", help="Path to corpus .jsonl or .txt")
+    p_tok.add_argument("--out", default="hues_v2_tokenizer.json")
+    p_tok.add_argument("--vocab-size", type=int, default=32768)
+    p_tok.add_argument("--min-freq", type=int, default=2)
+
+    p_train = sub.add_parser("train", help="Train HuesV2 model with APOLLO + Cosine LR")
+    p_train.add_argument("corpus", help="Path to corpus .jsonl or .txt")
+    p_train.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
+    p_train.add_argument("--tok", default="hues_v2_tokenizer.json")
+    p_train.add_argument("--out", default="hues_v2.pt")
+    p_train.add_argument("--resume", default=None)
+    p_train.add_argument("--steps", type=int, default=100)
+    p_train.add_argument("--batch-size", type=int, default=2)
+    p_train.add_argument("--grad-accum", type=int, default=1)
+    p_train.add_argument("--seq-len", type=int, default=256)
+    p_train.add_argument("--lr", type=float, default=1e-3)
+    p_train.add_argument("--apollo-rank", type=int, default=16)
+    p_train.add_argument("--freeze-stem", action="store_true")
+    p_train.add_argument("--bf16", action="store_true")
+    p_train.add_argument("--eval-interval", type=int, default=25)
+    p_train.add_argument("--save-interval", type=int, default=50)
+
+    p_chat = sub.add_parser("chat", help="Launch interactive HuesV2 chat with sleep consolidation")
+    p_chat.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
+    p_chat.add_argument("--ckpt", default="hues_v2.pt")
+    p_chat.add_argument("--tok", default="hues_v2_tokenizer.json")
+    p_chat.add_argument("--archive", default="hues_v2_archive.sqlite3")
+    p_chat.add_argument("--temp", type=float, default=0.0)
+
     args = parser.parse_args(argv)
     if args.command == "budget":
         cmd_budget(args.preset)
@@ -138,6 +291,18 @@ def main(argv: list[str] | None = None) -> None:
         cmd_smoke()
     elif args.command == "prepare-huesos":
         cmd_prepare_huesos(args.repo_path, args.out, args.max_chars)
+    elif args.command == "train-tok":
+        cmd_train_tok(args.corpus, args.out, args.vocab_size, args.min_freq)
+    elif args.command == "train":
+        cmd_train(args)
+    elif args.command == "chat":
+        run_interactive_chat(
+            preset=args.preset,
+            ckpt_path=args.ckpt,
+            tok_path=args.tok,
+            archive_path=args.archive,
+            temperature=args.temp,
+        )
 
 
 if __name__ == "__main__":

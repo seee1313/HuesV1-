@@ -271,9 +271,9 @@ class SleepConsolidator:
         if was_training:
             self.model.train()
         loss_val = float(out["cortex_loss"].item())
-        emb_vec = self.model.embed(x).mean(dim=(0, 1)).detach().cpu()
+        assoc_vec = out["assoc_query"][:, -1, :].squeeze(0).detach().cpu()
         hidden_sample = out["hidden"].reshape(-1, self.model.cfg.d_cortex).detach().cpu()
-        return loss_val, emb_vec, hidden_sample
+        return loss_val, assoc_vec, hidden_sample
 
     @torch.no_grad()
     def evaluate_validation(
