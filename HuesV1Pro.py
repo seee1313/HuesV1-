@@ -21,7 +21,7 @@ import torch.nn.functional as F
 # 6 физических ядер Ryzen дают максимальную скорость кэша без долбёжки в 100% SMT
 torch.set_num_threads(min(6, os.cpu_count() or 6))
 DEVICE = torch.device("cpu")
-SAVE_PATH = "hues_v1_pro.pt"
+SAVE_PATH = os.environ.get("HUESV1_MODEL_PATH", "hues_v1_pro.pt")
 
 PARASITE_WORDS = {
     "смысл", "диалог", "понятен", "обьясни", "обьясни?", "объясни", "объясни?",
@@ -677,52 +677,72 @@ class HuesBrainController:
             "knowledge_sentences": self.knowledge_sentences,
             "sleep_cycles": self.sleep_cycles,
         }
-        torch.save(state, SAVE_PATH)
+        # Replace atomically so interruption cannot leave a half-written checkpoint.
+        parent = os.path.dirname(os.path.abspath(SAVE_PATH))
+        os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{SAVE_PATH}.tmp"
+        torch.save(state, tmp_path)
+        os.replace(tmp_path, SAVE_PATH)
         if not quiet:
             size_mb = os.path.getsize(SAVE_PATH) / (1024 * 1024)
             print(f"💾 [СОХРАНЕНО в {SAVE_PATH}]: {size_mb:.2f} МБ | {self.brain.count_parameters():,} параметров.")
 
     def load_brain(self):
+        # weights_only=True avoids arbitrary Python object deserialization from a checkpoint.
+        # A checkpoint that fails validation must not be silently replaced by a fresh model.
         try:
-            state = torch.load(SAVE_PATH, map_location=DEVICE, weights_only=False)
-            saved_vocab_limit = state.get("vocab_limit", 4096)
-            num_exp = state.get("num_experts", 3)
+            state = torch.load(SAVE_PATH, map_location=DEVICE, weights_only=True)
+            if not isinstance(state, dict):
+                raise ValueError("checkpoint root must be a dictionary")
+            required = {"vocab_limit", "word2id", "id2word", "next_id", "num_experts", "brain_state"}
+            missing = required.difference(state)
+            if missing:
+                raise ValueError(f"checkpoint is missing fields: {', '.join(sorted(missing))}")
+
+            saved_vocab_limit = int(state["vocab_limit"])
+            num_exp = int(state["num_experts"])
+            if saved_vocab_limit < 8 or num_exp < 1:
+                raise ValueError("checkpoint has invalid vocabulary or expert count")
 
             self.tokenizer.vocab_limit = saved_vocab_limit
             self.brain = EvolvingBrain1M(
                 vocab_limit=saved_vocab_limit, d_model=128, n_heads=4, initial_experts=num_exp
             ).to(DEVICE)
-            self.brain.load_state_dict(state["brain_state"])
+            self.brain.load_state_dict(state["brain_state"], strict=True)
 
-            self.tokenizer.word2id = state["word2id"]
-            self.tokenizer.id2word = {int(k): v for k, v in state["id2word"].items()}
-            self.tokenizer.next_id = state["next_id"]
-            self.sleep_cycles = state.get("sleep_cycles", 0)
+            self.tokenizer.word2id = {str(k): int(v) for k, v in state["word2id"].items()}
+            self.tokenizer.id2word = {int(k): str(v) for k, v in state["id2word"].items()}
+            self.tokenizer.next_id = int(state["next_id"])
+            if not 0 < self.tokenizer.next_id <= saved_vocab_limit:
+                raise ValueError("checkpoint has invalid tokenizer next_id")
+            self.sleep_cycles = int(state.get("sleep_cycles", 0))
 
-            # Оставляем в памяти ядра только осмысленные фразы без сырого скобочного мусора
+            # Keep useful stored text, but preserve trained tensors exactly as saved.
             raw_sents = state.get("knowledge_sentences", [])
             self.knowledge_sentences = [
-                s for s in raw_sents if s.count("{") + s.count(";") < 3 and "PciAddress" not in s
+                s for s in raw_sents
+                if isinstance(s, str) and s.count("{") + s.count(";") < 3 and "PciAddress" not in s
             ]
 
             cg = state.get("concept_graph", {})
             for k, v in cg.items():
-                self.concept_graph[k] = Counter(v)
+                self.concept_graph[str(k)] = Counter(v)
 
             self._purge_parasites_from_memory()
-            self.brain.detox_and_rebalance_brain()
-            # Впрыскиваем живые разговорные рефлексы поверх 145M базы знаний
+            # Do not mutate embeddings/router on load: inference must use the saved weights.
             self._seed_initial_instincts()
             self.dialogue_buffer.clear()
             self.context_tokens = 0
 
-            print(f"💉 [ДЕТОКС И РЕАНИМАЦИЯ УСПЕШНЫ]: Кляп 'PciAddress' удалён, нормы 27 554 слов выровнены!")
-            print(f"🧠 [МОЗГ ГОТОВ]: {self.brain.count_parameters():,} параметров "
-                  f"({len(self.brain.experts)} экспертов активны, словарь {self.tokenizer.next_id}/{self.brain.vocab_limit}, "
-                  f"снов: {self.sleep_cycles})")
+            print(f"🧠 [МОЗГ ЗАГРУЖЕН]: {self.brain.count_parameters():,} параметров "
+                  f"({len(self.brain.experts)} экспертов, словарь "
+                  f"{self.tokenizer.next_id}/{self.brain.vocab_limit}, снов: {self.sleep_cycles})")
         except Exception as e:
-            print(f"⚠️ Не удалось загрузить старый чекпоинт ({e}), создаю чистый мозг 1M...")
-            self._seed_initial_instincts()
+            raise RuntimeError(
+                f"Не удалось безопасно загрузить checkpoint {SAVE_PATH!r}: {e}. "
+                "Файл не был перезаписан; проверьте версию PyTorch и целостность модели."
+            ) from e
+
 
 
 # =====================================================================
