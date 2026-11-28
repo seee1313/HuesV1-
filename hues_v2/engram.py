@@ -101,9 +101,13 @@ class EngramMemory(nn.Module):
         hidden_states: torch.Tensor,
         token_ids: torch.Tensor,
         prev_tokens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        past_conv: torch.Tensor | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """
         Return gated conditional memory update of shape [B, T, d_model].
+        When use_cache=True, returns (gated, next_conv_cache) so conv_kernel > 1
+        matches full-sequence causal convolution exactly across incremental decode steps.
         """
         h2_raw, h3_raw = self._compute_ngram_hashes(token_ids, prev_tokens=prev_tokens)
         idx2 = h2_raw % self.num_slots
@@ -129,12 +133,34 @@ class EngramMemory(nn.Module):
         val = self.val_proj(e_cat)
         gated = gate * val
 
-        if self.causal_conv is not None and hidden_states.shape[1] > 1:
-            # Causal left-padded depthwise smoothing
-            padded = F.pad(gated.transpose(1, 2), (self.conv_kernel - 1, 0))
-            conv_out = self.causal_conv(padded).transpose(1, 2)
+        next_conv: torch.Tensor | None = None
+        if self.causal_conv is not None:
+            need_pad = self.conv_kernel - 1
+            gated_t = gated.transpose(1, 2)  # [B, d_model, T]
+            raw_cat = (
+                torch.cat((past_conv, gated_t), dim=2)
+                if past_conv is not None
+                else gated_t
+            )
+            need_in = gated_t.shape[2] + need_pad
+            if raw_cat.shape[2] < need_in:
+                conv_in = F.pad(raw_cat, (need_in - raw_cat.shape[2], 0))
+            else:
+                conv_in = raw_cat[:, :, -need_in:]
+
+            if use_cache:
+                keep = (
+                    need_pad
+                    if (past_conv is None or gated_t.shape[2] == 1)
+                    else (need_pad + gated_t.shape[2])
+                )
+                next_conv = raw_cat[:, :, -keep:].detach()
+
+            conv_out = self.causal_conv(conv_in).transpose(1, 2)
             gated = gated + F.silu(conv_out)
 
+        if use_cache:
+            return gated, next_conv
         return gated
 
     @torch.no_grad()

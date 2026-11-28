@@ -18,9 +18,57 @@ class CortexOutput:
     hidden: torch.Tensor
     mtp_logits: list[torch.Tensor] | None = None
     kv_caches: list | None = None
+    engram_convs: list[torch.Tensor | None] | None = None
     titans_states: dict[int, TitansState] | None = None
     expert_loads: list[torch.Tensor] | None = None
     router_entropy: float = 0.0
+
+
+def apply_decoding_penalties(
+    logits: torch.Tensor,
+    token_counts: dict[int, int] | None = None,
+    history: list[int] | None = None,
+    repetition_penalty: float = 1.0,
+    frequency_penalty: float = 0.0,
+    no_repeat_ngram_size: int = 0,
+) -> torch.Tensor:
+    need_pen = bool(token_counts) and (
+        repetition_penalty != 1.0 or frequency_penalty != 0.0
+    )
+    need_ngram = (
+        no_repeat_ngram_size >= 2
+        and history is not None
+        and len(history) >= no_repeat_ngram_size - 1
+    )
+    if not need_pen and not need_ngram:
+        return logits
+
+    out = logits.clone()
+    if need_pen and token_counts:
+        items = sorted(token_counts.items())
+        idx_t = torch.tensor([k for k, _ in items], dtype=torch.long, device=out.device)
+        if repetition_penalty != 1.0:
+            vals = out[:, idx_t]
+            out[:, idx_t] = torch.where(
+                vals > 0, vals / repetition_penalty, vals * repetition_penalty
+            )
+        if frequency_penalty != 0.0:
+            cnt_t = torch.tensor(
+                [v for _, v in items], dtype=out.dtype, device=out.device
+            ).unsqueeze(0)
+            out[:, idx_t] = out[:, idx_t] - frequency_penalty * cnt_t
+
+    if need_ngram and history is not None:
+        n = no_repeat_ngram_size
+        prefix = history[-(n - 1) :]
+        banned: set[int] = set()
+        for i in range(len(history) - n + 1):
+            if history[i : i + n - 1] == prefix:
+                banned.add(history[i + n - 1])
+        if banned and len(banned) < out.shape[-1]:
+            b_idx = torch.tensor(sorted(banned), dtype=torch.long, device=out.device)
+            out[:, b_idx] = float("-inf")
+    return out
 
 
 class DeepSeekMoELayer(nn.Module):
@@ -254,6 +302,7 @@ class HuesV2CortexLayer(nn.Module):
         prev_tokens: torch.Tensor | None = None,
         tag_prior: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        past_engram_conv: torch.Tensor | None = None,
         use_cache: bool = False,
         key_padding_mask: torch.Tensor | None = None,
         titans_state: TitansState | None = None,
@@ -262,6 +311,7 @@ class HuesV2CortexLayer(nn.Module):
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor] | None,
+        torch.Tensor | None,
         TitansState | None,
         torch.Tensor,
         float,
@@ -274,8 +324,19 @@ class HuesV2CortexLayer(nn.Module):
         )
         x = x + attn_out
 
+        next_engram_conv: torch.Tensor | None = None
         if self.engram is not None and token_ids is not None:
-            x = x + self.engram(x, token_ids=token_ids, prev_tokens=prev_tokens)
+            if use_cache:
+                engram_out, next_engram_conv = self.engram(
+                    x,
+                    token_ids=token_ids,
+                    prev_tokens=prev_tokens,
+                    past_conv=past_engram_conv,
+                    use_cache=True,
+                )
+            else:
+                engram_out = self.engram(x, token_ids=token_ids, prev_tokens=prev_tokens)
+            x = x + engram_out
 
         next_titans = titans_state
         if self.titans is not None:
@@ -290,7 +351,7 @@ class HuesV2CortexLayer(nn.Module):
             update_balance_bias=update_moe_bias,
         )
         x = x + moe_out
-        return x, next_kv, next_titans, counts, entropy
+        return x, next_kv, next_engram_conv, next_titans, counts, entropy
 
 
 class HuesV2Cortex(nn.Module):
@@ -353,6 +414,7 @@ class HuesV2Cortex(nn.Module):
         prev_tokens: torch.Tensor | None = None,
         future_embeds: list[torch.Tensor] | None = None,
         past_kvs: list | None = None,
+        past_engram_convs: list[torch.Tensor | None] | None = None,
         use_cache: bool = False,
         key_padding_mask: torch.Tensor | None = None,
         titans_states: dict[int, TitansState] | None = None,
@@ -365,19 +427,22 @@ class HuesV2Cortex(nn.Module):
             x = x + g * bridge
 
         next_kvs = [] if use_cache else None
+        next_engram_convs = [] if use_cache else None
         next_titans: dict[int, TitansState] = {}
         loads: list[torch.Tensor] = []
         entropies: list[float] = []
 
         for idx, layer in enumerate(self.layers):
             pkv = past_kvs[idx] if past_kvs is not None else None
+            pec = past_engram_convs[idx] if past_engram_convs is not None else None
             t_state = titans_states.get(idx) if titans_states is not None else None
-            x, nkv, nt_state, counts, ent = layer(
+            x, nkv, nec, nt_state, counts, ent = layer(
                 x,
                 token_ids=token_ids,
                 prev_tokens=prev_tokens,
                 tag_prior=tag_prior,
                 past_kv=pkv,
+                past_engram_conv=pec,
                 use_cache=use_cache,
                 key_padding_mask=key_padding_mask,
                 titans_state=t_state,
@@ -386,6 +451,8 @@ class HuesV2Cortex(nn.Module):
             )
             if use_cache and next_kvs is not None:
                 next_kvs.append(nkv)
+            if use_cache and next_engram_convs is not None:
+                next_engram_convs.append(nec)
             if nt_state is not None:
                 next_titans[idx] = nt_state
             loads.append(counts)
@@ -419,6 +486,7 @@ class HuesV2Cortex(nn.Module):
             hidden=x,
             mtp_logits=mtp_logits,
             kv_caches=next_kvs,
+            engram_convs=next_engram_convs,
             titans_states=next_titans or None,
             expert_loads=loads,
             router_entropy=mean_entropy,
@@ -432,8 +500,10 @@ class HuesV2Cortex(nn.Module):
         embed_weight: torch.Tensor,
         n_draft: int = 2,
         token_counts: dict[int, int] | None = None,
+        history: list[int] | None = None,
         repetition_penalty: float = 1.0,
         frequency_penalty: float = 0.0,
+        no_repeat_ngram_size: int = 0,
     ) -> list[int]:
         """
         Fast multi-token draft from Cortex's single MTP block (no full 12-layer MoE traversal).
@@ -441,8 +511,11 @@ class HuesV2Cortex(nn.Module):
         cur_tok_embed: [1, 1, d_emb] embedding of the current unverified token
         """
         drafts: list[int] = []
-        use_pen = bool(token_counts) and (repetition_penalty != 1.0 or frequency_penalty != 0.0)
+        use_pen = bool(token_counts) and (
+            repetition_penalty != 1.0 or frequency_penalty != 0.0
+        )
         cur_counts = dict(token_counts) if use_pen else None
+        cur_hist = list(history) if (history is not None and no_repeat_ngram_size >= 2) else None
         h_mtp = last_hidden
         tok_emb = cur_tok_embed
         for _ in range(n_draft):
@@ -455,24 +528,20 @@ class HuesV2Cortex(nn.Module):
             )
             h_mtp, _ = self.mtp_block(combined, use_cache=False)
             logits = self._project_logits(h_mtp, embed_weight)[:, -1, :]
-            if cur_counts:
-                items = sorted(cur_counts.items())
-                idx_t = torch.tensor([k for k, _ in items], dtype=torch.long, device=logits.device)
-                logits = logits.clone()
-                if repetition_penalty != 1.0:
-                    vals = logits[:, idx_t]
-                    logits[:, idx_t] = torch.where(
-                        vals > 0, vals / repetition_penalty, vals * repetition_penalty
-                    )
-                if frequency_penalty != 0.0:
-                    cnt_t = torch.tensor(
-                        [v for _, v in items], dtype=logits.dtype, device=logits.device
-                    ).unsqueeze(0)
-                    logits[:, idx_t] = logits[:, idx_t] - frequency_penalty * cnt_t
+            logits = apply_decoding_penalties(
+                logits,
+                token_counts=cur_counts,
+                history=cur_hist,
+                repetition_penalty=repetition_penalty,
+                frequency_penalty=frequency_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+            )
             tok = int(torch.argmax(logits, dim=-1).item())
             drafts.append(tok)
             if cur_counts is not None:
                 cur_counts[tok] = cur_counts.get(tok, 0) + 1
+            if cur_hist is not None:
+                cur_hist.append(tok)
             tok_emb = F.embedding(
                 torch.tensor([[tok]], device=last_hidden.device), embed_weight
             )
