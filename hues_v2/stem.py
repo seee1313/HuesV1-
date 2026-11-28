@@ -201,6 +201,8 @@ class HuesV2Brainstem(nn.Module):
             if (
                 not self.training
                 and not use_cache
+                and num_loops is None
+                and seq_len == 1
                 and float(remaining.max().item()) < (1.0 - self.cfg.mor_exit_threshold)
             ):
                 x = accum + remaining * x_step

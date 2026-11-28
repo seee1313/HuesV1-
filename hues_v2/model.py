@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import HuesV2Config
-from .cortex import CortexOutput, HuesV2Cortex
+from .cortex import CortexOutput, HuesV2Cortex, apply_decoding_penalties
 from .stem import HuesV2Brainstem, StemOutput
 from .tags import CORE_TAGS, format_top_tags
 from .titans import TitansState
@@ -162,6 +162,46 @@ class HuesV2Model(nn.Module):
             if was_training:
                 self.train()
 
+    @staticmethod
+    def _trim_stem_caches(caches: dict, keep_len: int) -> dict:
+        return {
+            "prelude": [
+                (k[:, :, :keep_len, :], v[:, :, :keep_len, :])
+                for (k, v) in caches["prelude"]
+            ],
+            "core": [
+                [
+                    (k[:, :, :keep_len, :], v[:, :, :keep_len, :])
+                    for (k, v) in step_kvs
+                ]
+                for step_kvs in caches["core"]
+            ],
+            "coda": [
+                (k[:, :, :keep_len, :], v[:, :, :keep_len, :])
+                for (k, v) in caches["coda"]
+            ],
+        }
+
+    @staticmethod
+    def _trim_engram_convs(
+        convs: list[torch.Tensor | None] | None,
+        rollback: int,
+        need_pad: int,
+    ) -> list[torch.Tensor | None] | None:
+        if convs is None or need_pad <= 0:
+            return convs
+        trimmed: list[torch.Tensor | None] = []
+        for c in convs:
+            if c is None:
+                trimmed.append(None)
+            else:
+                keep = max(0, c.shape[2] - max(0, rollback))
+                if keep == 0:
+                    trimmed.append(None)
+                else:
+                    trimmed.append(c[:, :, :keep][:, :, -need_pad:])
+        return trimmed
+
     @torch.no_grad()
     def _prefill_with_stem_bridge(
         self,
@@ -170,20 +210,26 @@ class HuesV2Model(nn.Module):
         titans_states: dict[int, TitansState] | None = None,
         update_titans: bool = False,
     ) -> tuple[CortexOutput, dict[int, TitansState] | None, dict]:
-        analysis = self.analyze_prompt(prompt_ids, latent_steps=latent_steps)
+        del latent_steps
         prompt_embeds = self.embed(prompt_ids)
-        bridge = analysis["prompt_bridge"].clone()
-        thought_bridges = analysis["thought_bridges"]
-        if thought_bridges.numel() > 0:
-            bridge[:, -1:, :] = bridge[:, -1:, :] + 0.5 * thought_bridges.mean(
-                dim=1, keepdim=True
-            )
+        stem_out: StemOutput = self.stem(
+            prompt_embeds,
+            num_loops=self.cfg.stem_max_loops,
+            use_cache=True,
+        )
+        analysis = {
+            "stem_caches": stem_out.kv_caches,
+            "tag_probs": stem_out.tag_probs[:, -1:, :],
+            "top_tags": format_top_tags(stem_out.tag_probs[0, -1], top_k=5),
+            "assoc_query": stem_out.assoc_query[:, -1, :],
+            "loops_used": stem_out.loops_used,
+        }
 
         cortex_out = self.cortex(
             prompt_embeds,
             self.embed.weight,
-            bridge=bridge,
-            tag_prior=analysis["tag_probs"],
+            bridge=stem_out.bridge,
+            tag_prior=stem_out.tag_probs,
             token_ids=prompt_ids,
             use_cache=True,
             titans_states=titans_states,
@@ -201,6 +247,7 @@ class HuesV2Model(nn.Module):
         top_k: int = 40,
         repetition_penalty: float = 1.0,
         frequency_penalty: float = 0.0,
+        no_repeat_ngram_size: int = 0,
         eos_id: int | None = 2,
         latent_steps: int | None = None,
         speculative: bool = True,
@@ -210,8 +257,8 @@ class HuesV2Model(nn.Module):
         return_info: bool = False,
     ):
         """
-        Autoregressive decoding guided by Brainstem tags & associations, with Cortex KV-cache
-        and Cortex-MTP Speculative Decoding.
+        Autoregressive decoding guided by causal Brainstem KV-cache, Engram Conv-cache,
+        Cortex KV-cache, and Cortex-MTP Speculative Decoding.
         """
         if prompt_ids.shape[0] != 1:
             raise ValueError("generate() currently expects batch_size=1")
@@ -225,23 +272,28 @@ class HuesV2Model(nn.Module):
                 titans_states=titans_states,
                 update_titans=update_titans,
             )
+            stem_caches = analysis["stem_caches"]
             kv_caches = prefill_out.kv_caches
-            tag_prior = analysis["tag_probs"]  # [1, 1, num_tags]
+            engram_convs = prefill_out.engram_convs
+            need_engram_pad = max(0, self.cfg.engram_conv_kernel - 1)
             last_hidden = prefill_out.hidden[:, -1:, :]
             token_counts: dict[int, int] = {}
-            for t in prompt_ids[0, -64:].tolist():
-                tid = int(t)
+            history: list[int] = [int(t) for t in prompt_ids[0].tolist()]
+            for tid in history[-64:]:
                 token_counts[tid] = token_counts.get(tid, 0) + 1
             first_tok = self._sample_from_logits(
                 prefill_out.logits[:, -1, :],
                 temperature=temperature,
                 top_k=top_k,
                 token_counts=token_counts,
+                history=history,
                 repetition_penalty=repetition_penalty,
                 frequency_penalty=frequency_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
             )
 
             generated: list[int] = [first_tok]
+            history.append(first_tok)
             token_counts[first_tok] = token_counts.get(first_tok, 0) + 1
             all_tokens = torch.cat(
                 (prompt_ids, torch.tensor([[first_tok]], device=prompt_ids.device)), dim=1
@@ -263,20 +315,30 @@ class HuesV2Model(nn.Module):
                 prev_toks = all_tokens[:, :-1]
 
                 if not speculative or draft_steps < 1 or temperature > 0.0:
+                    cur_emb = self.embed(cur_tok)
+                    cur_stem: StemOutput = self.stem(
+                        cur_emb,
+                        num_loops=self.cfg.stem_max_loops,
+                        past_caches=stem_caches,
+                        use_cache=True,
+                    )
+                    stem_caches = cur_stem.kv_caches
                     step_out = self.cortex(
-                        self.embed(cur_tok),
+                        cur_emb,
                         self.embed.weight,
-                        bridge=None,
-                        tag_prior=tag_prior,
+                        bridge=cur_stem.bridge,
+                        tag_prior=cur_stem.tag_probs,
                         token_ids=cur_tok,
                         prev_tokens=prev_toks,
                         past_kvs=kv_caches,
+                        past_engram_convs=engram_convs,
                         use_cache=True,
                         titans_states=cur_titans,
-                        update_titans=update_titans,
+                        update_titans=False,
                         update_moe_bias=False,
                     )
                     kv_caches = step_out.kv_caches
+                    engram_convs = step_out.engram_convs
                     cur_titans = step_out.titans_states
                     last_hidden = step_out.hidden[:, -1:, :]
                     nxt = self._sample_from_logits(
@@ -284,10 +346,13 @@ class HuesV2Model(nn.Module):
                         temperature=temperature,
                         top_k=top_k,
                         token_counts=token_counts,
+                        history=history,
                         repetition_penalty=repetition_penalty,
                         frequency_penalty=frequency_penalty,
+                        no_repeat_ngram_size=no_repeat_ngram_size,
                     )
                     generated.append(nxt)
+                    history.append(nxt)
                     token_counts[nxt] = token_counts.get(nxt, 0) + 1
                     all_tokens = torch.cat(
                         (all_tokens, torch.tensor([[nxt]], device=prompt_ids.device)),
@@ -304,8 +369,10 @@ class HuesV2Model(nn.Module):
                         self.embed.weight,
                         n_draft=k_draft,
                         token_counts=token_counts,
+                        history=history,
                         repetition_penalty=repetition_penalty,
                         frequency_penalty=frequency_penalty,
+                        no_repeat_ngram_size=no_repeat_ngram_size,
                     )
                     spec_drafted += len(drafted)
 
@@ -315,17 +382,25 @@ class HuesV2Model(nn.Module):
                         dtype=torch.long,
                     )
                     past_len = kv_caches[0][0].shape[2]
+                    verify_emb = self.embed(verify_ids)
+                    verify_stem: StemOutput = self.stem(
+                        verify_emb,
+                        num_loops=self.cfg.stem_max_loops,
+                        past_caches=stem_caches,
+                        use_cache=True,
+                    )
                     verify_out = self.cortex(
-                        self.embed(verify_ids),
+                        verify_emb,
                         self.embed.weight,
-                        bridge=None,
-                        tag_prior=tag_prior,
+                        bridge=verify_stem.bridge,
+                        tag_prior=verify_stem.tag_probs,
                         token_ids=verify_ids,
                         prev_tokens=prev_toks,
                         past_kvs=kv_caches,
+                        past_engram_convs=engram_convs,
                         use_cache=True,
                         titans_states=cur_titans,
-                        update_titans=update_titans,
+                        update_titans=False,
                         update_moe_bias=False,
                     )
                     cur_titans = verify_out.titans_states
@@ -333,14 +408,17 @@ class HuesV2Model(nn.Module):
                     accepted: list[int] = []
                     hit_eos = False
                     for i, d_tok in enumerate(drafted):
-                        c_logits = self._apply_penalties(
+                        c_logits = apply_decoding_penalties(
                             verify_out.logits[:, i, :],
                             token_counts=token_counts,
+                            history=history,
                             repetition_penalty=repetition_penalty,
                             frequency_penalty=frequency_penalty,
+                            no_repeat_ngram_size=no_repeat_ngram_size,
                         )
                         c_tok = int(torch.argmax(c_logits, dim=-1).item())
                         accepted.append(c_tok)
+                        history.append(c_tok)
                         token_counts[c_tok] = token_counts.get(c_tok, 0) + 1
                         if c_tok == d_tok:
                             spec_accepted += 1
@@ -351,14 +429,17 @@ class HuesV2Model(nn.Module):
                             break
                     else:
                         if len(generated) + len(accepted) < max_new_tokens:
-                            b_logits = self._apply_penalties(
+                            b_logits = apply_decoding_penalties(
                                 verify_out.logits[:, len(drafted), :],
                                 token_counts=token_counts,
+                                history=history,
                                 repetition_penalty=repetition_penalty,
                                 frequency_penalty=frequency_penalty,
+                                no_repeat_ngram_size=no_repeat_ngram_size,
                             )
                             bonus = int(torch.argmax(b_logits, dim=-1).item())
                             accepted.append(bonus)
+                            history.append(bonus)
                             token_counts[bonus] = token_counts.get(bonus, 0) + 1
                             if eos_id is not None and bonus == eos_id:
                                 hit_eos = True
@@ -369,6 +450,14 @@ class HuesV2Model(nn.Module):
                         (k[:, :, :keep_kv_len, :], v[:, :, :keep_kv_len, :])
                         for (k, v) in verify_out.kv_caches
                     ]
+                    stem_caches = self._trim_stem_caches(
+                        verify_stem.kv_caches, keep_kv_len
+                    )
+                    engram_convs = self._trim_engram_convs(
+                        verify_out.engram_convs,
+                        rollback=verify_ids.shape[1] - n_acc,
+                        need_pad=need_engram_pad,
+                    )
                     last_hidden = verify_out.hidden[:, n_acc - 1 : n_acc, :]
 
                     generated.extend(accepted)
@@ -391,43 +480,23 @@ class HuesV2Model(nn.Module):
                 self.train()
 
     @staticmethod
-    def _apply_penalties(
-        logits: torch.Tensor,
-        token_counts: dict[int, int] | None,
-        repetition_penalty: float = 1.0,
-        frequency_penalty: float = 0.0,
-    ) -> torch.Tensor:
-        if not token_counts or (repetition_penalty == 1.0 and frequency_penalty == 0.0):
-            return logits
-        items = sorted(token_counts.items())
-        out = logits.clone()
-        idx_t = torch.tensor([k for k, _ in items], dtype=torch.long, device=logits.device)
-        if repetition_penalty != 1.0:
-            vals = out[:, idx_t]
-            out[:, idx_t] = torch.where(
-                vals > 0, vals / repetition_penalty, vals * repetition_penalty
-            )
-        if frequency_penalty != 0.0:
-            cnt_t = torch.tensor(
-                [v for _, v in items], dtype=logits.dtype, device=logits.device
-            ).unsqueeze(0)
-            out[:, idx_t] = out[:, idx_t] - frequency_penalty * cnt_t
-        return out
-
-    @staticmethod
     def _sample_from_logits(
         logits: torch.Tensor,
         temperature: float = 0.0,
         top_k: int = 40,
         token_counts: dict[int, int] | None = None,
+        history: list[int] | None = None,
         repetition_penalty: float = 1.0,
         frequency_penalty: float = 0.0,
+        no_repeat_ngram_size: int = 0,
     ) -> int:
-        logits = HuesV2Model._apply_penalties(
+        logits = apply_decoding_penalties(
             logits,
             token_counts=token_counts,
+            history=history,
             repetition_penalty=repetition_penalty,
             frequency_penalty=frequency_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
         )
         if temperature <= 0.0:
             return int(torch.argmax(logits, dim=-1).item())

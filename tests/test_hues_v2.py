@@ -144,14 +144,30 @@ class HuesV2ModelTests(unittest.TestCase):
         from hues_v2.engram import EngramMemory
 
         torch.manual_seed(7)
-        engram = EngramMemory(d_model=64, num_slots=256, d_engram=16, conv_kernel=1)
+        engram = EngramMemory(d_model=64, num_slots=256, d_engram=16, conv_kernel=4)
+        torch.nn.init.normal_(engram.causal_conv.weight, std=0.05)
         engram.eval()
         ids = torch.tensor([[12, 44, 79, 103, 18]], dtype=torch.long)
         hidden = torch.randn(1, 5, 64)
 
         full_out = engram(hidden, ids)
-        step_out = engram(hidden[:, 3:4, :], ids[:, 3:4], prev_tokens=ids[:, :3])
-        self.assertTrue(torch.allclose(full_out[:, 3:4, :], step_out, atol=1e-6))
+        _, conv_cache = engram(hidden[:, :3, :], ids[:, :3], use_cache=True)
+        step_out, conv_cache = engram(
+            hidden[:, 3:4, :],
+            ids[:, 3:4],
+            prev_tokens=ids[:, :3],
+            past_conv=conv_cache,
+            use_cache=True,
+        )
+        step_out_4, _ = engram(
+            hidden[:, 4:5, :],
+            ids[:, 4:5],
+            prev_tokens=ids[:, :4],
+            past_conv=conv_cache,
+            use_cache=True,
+        )
+        self.assertTrue(torch.allclose(full_out[:, 3:4, :], step_out, atol=1e-5))
+        self.assertTrue(torch.allclose(full_out[:, 4:5, :], step_out_4, atol=1e-5))
 
         old_p = sum(p.numel() for p in engram.parameters())
         total_slots = engram.expand_capacity(64)
@@ -235,8 +251,20 @@ class HuesV2ModelTests(unittest.TestCase):
             losses.append(float(out["loss"].item()))
         self.assertLess(losses[-1], losses[0])
 
-        # Exactness check: greedy Cortex-MTP speculative decoding == greedy standard Cortex decoding
+        # Exactness check: naive full-sequence forward == greedy Cortex decoding == greedy MTP speculative decoding
+        for layer in model.cortex.layers:
+            if layer.engram is not None and layer.engram.causal_conv is not None:
+                torch.nn.init.normal_(layer.engram.causal_conv.weight, std=0.05)
+
         prompt = torch.randint(8, cfg.vocab_size, (1, 6))
+        model.eval()
+        naive_seq = prompt.clone()
+        with torch.no_grad():
+            for _ in range(10):
+                lg = model(naive_seq, stem_loops=cfg.stem_max_loops)["logits"][:, -1, :]
+                nxt = int(torch.argmax(lg, dim=-1).item())
+                naive_seq = torch.cat((naive_seq, torch.tensor([[nxt]])), dim=1)
+
         seq_std, _, info_std = model.generate(
             prompt,
             max_new_tokens=10,
@@ -254,6 +282,7 @@ class HuesV2ModelTests(unittest.TestCase):
             eos_id=None,
             return_info=True,
         )
+        self.assertEqual(naive_seq.tolist(), seq_std.tolist())
         self.assertEqual(seq_std.tolist(), seq_spec.tolist())
         self.assertEqual(info_std["spec_drafted"], 0)
         self.assertGreater(info_spec["spec_drafted"], 0)
@@ -262,8 +291,9 @@ class HuesV2ModelTests(unittest.TestCase):
             prompt,
             max_new_tokens=10,
             temperature=0.0,
-            repetition_penalty=1.25,
-            frequency_penalty=0.70,
+            repetition_penalty=1.08,
+            frequency_penalty=0.0,
+            no_repeat_ngram_size=3,
             speculative=False,
             eos_id=None,
         )
@@ -271,8 +301,9 @@ class HuesV2ModelTests(unittest.TestCase):
             prompt,
             max_new_tokens=10,
             temperature=0.0,
-            repetition_penalty=1.25,
-            frequency_penalty=0.70,
+            repetition_penalty=1.08,
+            frequency_penalty=0.0,
+            no_repeat_ngram_size=3,
             speculative=True,
             draft_steps=2,
             eos_id=None,
@@ -428,6 +459,51 @@ class HuesV2ModelTests(unittest.TestCase):
                 self.assertTrue(tok_p.exists())
             finally:
                 session.close()
+
+            from hues_v2.cli import main as cli_main
+
+            corpus2_p = Path(tmp) / "ru_chat.jsonl"
+            corpus2_p.write_text(
+                '{"text": "<user> Привет! <assistant> Привет! Давай без кода на русском."}\n'
+                '{"text": "<user> Расскажи про HxFS. <assistant> HxFS — файловая система HuesOS."}\n',
+                encoding="utf-8",
+            )
+            cli_tok_p = Path(tmp) / "cli_tok.json"
+            cli_ckpt_p = Path(tmp) / "cli_ckpt.pt"
+            cli_main(
+                [
+                    "train-tok",
+                    str(corpus_p),
+                    str(corpus2_p),
+                    "--out",
+                    str(cli_tok_p),
+                    "--vocab-size",
+                    "384",
+                    "--min-freq",
+                    "1",
+                ]
+            )
+            self.assertTrue(cli_tok_p.exists())
+            cli_main(
+                [
+                    "train",
+                    str(corpus_p),
+                    str(corpus2_p),
+                    "--preset",
+                    "tiny",
+                    "--tok",
+                    str(cli_tok_p),
+                    "--out",
+                    str(cli_ckpt_p),
+                    "--steps",
+                    "4",
+                    "--batch-size",
+                    "2",
+                    "--seq-len",
+                    "48",
+                ]
+            )
+            self.assertTrue(cli_ckpt_p.exists())
 
 
 if __name__ == "__main__":

@@ -162,24 +162,24 @@ def cmd_prepare_huesos(
     )
 
 
-def cmd_train_tok(corpus_path: str, out_path: str, vocab_size: int, min_freq: int) -> None:
-    p = Path(corpus_path)
-    if not p.exists():
-        raise FileNotFoundError(f"Corpus not found: {corpus_path}")
-
+def cmd_train_tok(corpus_paths: list[str], out_path: str, vocab_size: int, min_freq: int) -> None:
     texts: list[str] = []
-    with p.open("r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            raw = line.strip()
-            if not raw:
-                continue
-            if p.suffix == ".jsonl":
-                try:
-                    texts.append(str(json.loads(raw).get("text", "")))
-                except json.JSONDecodeError:
+    for cp in corpus_paths:
+        p = Path(cp)
+        if not p.exists():
+            raise FileNotFoundError(f"Corpus not found: {cp}")
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw:
+                    continue
+                if p.suffix == ".jsonl":
+                    try:
+                        texts.append(str(json.loads(raw).get("text", "")))
+                    except json.JSONDecodeError:
+                        texts.append(raw)
+                else:
                     texts.append(raw)
-            else:
-                texts.append(raw)
 
     print(f"Training ByteBPETokenizer (target_vocab={vocab_size}) on {len(texts)} docs...", flush=True)
     tok = ByteBPETokenizer()
@@ -198,6 +198,7 @@ def cmd_train_tok(corpus_path: str, out_path: str, vocab_size: int, min_freq: in
 def cmd_train(args: argparse.Namespace) -> None:
     torch.set_num_threads(min(6, os.cpu_count() or 6))
     cfg = _get_preset(args.preset)
+    corpus_paths = args.corpus if isinstance(args.corpus, list) else [args.corpus]
 
     tok_path = Path(args.tok)
     if tok_path.exists():
@@ -207,7 +208,11 @@ def cmd_train(args: argparse.Namespace) -> None:
             cfg.vocab_size = tok.vocab_size
     else:
         tok = ByteBPETokenizer()
-        raw_lines = Path(args.corpus).read_text(encoding="utf-8", errors="ignore").splitlines()
+        raw_lines: list[str] = []
+        for cp in corpus_paths:
+            raw_lines.extend(Path(cp).read_text(encoding="utf-8", errors="ignore").splitlines())
+            if len(raw_lines) >= 2000:
+                break
         tok.train(raw_lines[:2000], vocab_size=cfg.vocab_size, min_frequency=1)
         tok.save(tok_path)
         print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}", flush=True)
@@ -219,14 +224,18 @@ def cmd_train(args: argparse.Namespace) -> None:
         model = HuesV2Model(cfg)
         print(f"Initialized HuesV2 ({args.preset}: {model.parameter_report()['total']:,} params)", flush=True)
 
-    print(f"Tokenizing corpus {args.corpus}...", flush=True)
-    samples = load_training_samples(
-        args.corpus,
-        tokenizer=tok,
-        num_tags=cfg.num_tags,
-        seq_len=args.seq_len,
-    )
-    print(f"Loaded {len(samples)} training chunks (seq_len<={args.seq_len})", flush=True)
+    samples = []
+    for cp in corpus_paths:
+        print(f"Tokenizing corpus {cp}...", flush=True)
+        part = load_training_samples(
+            cp,
+            tokenizer=tok,
+            num_tags=cfg.num_tags,
+            seq_len=args.seq_len,
+        )
+        print(f"  -> {len(part)} chunks from {cp}", flush=True)
+        samples.extend(part)
+    print(f"Loaded {len(samples)} total training chunks (seq_len<={args.seq_len})", flush=True)
 
     tcfg = TrainConfig(
         max_steps=args.steps,
@@ -276,13 +285,13 @@ def main(argv: list[str] | None = None) -> None:
     p_prep.add_argument("--no-qa", action="store_true", help="Skip synthesized <user>/<assistant> Q&A pairs")
 
     p_tok = sub.add_parser("train-tok", help="Train ByteBPETokenizer on JSONL or text corpus")
-    p_tok.add_argument("corpus", help="Path to corpus .jsonl or .txt")
+    p_tok.add_argument("corpus", nargs="+", help="One or more paths to .jsonl or .txt files")
     p_tok.add_argument("--out", default="hues_v2_tokenizer.json")
     p_tok.add_argument("--vocab-size", type=int, default=32768)
     p_tok.add_argument("--min-freq", type=int, default=2)
 
     p_train = sub.add_parser("train", help="Train HuesV2 model with APOLLO + Cosine LR")
-    p_train.add_argument("corpus", help="Path to corpus .jsonl or .txt")
+    p_train.add_argument("corpus", nargs="+", help="One or more paths to .jsonl or .txt files")
     p_train.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
     p_train.add_argument("--tok", default="hues_v2_tokenizer.json")
     p_train.add_argument("--out", default="hues_v2.pt")
@@ -305,8 +314,9 @@ def main(argv: list[str] | None = None) -> None:
     p_chat.add_argument("--tok", default="hues_v2_tokenizer.json")
     p_chat.add_argument("--archive", default="hues_v2_archive.sqlite3")
     p_chat.add_argument("--temp", type=float, default=0.0)
-    p_chat.add_argument("--rep-penalty", type=float, default=1.20)
-    p_chat.add_argument("--freq-penalty", type=float, default=0.70)
+    p_chat.add_argument("--rep-penalty", type=float, default=1.08)
+    p_chat.add_argument("--freq-penalty", type=float, default=0.0)
+    p_chat.add_argument("--no-repeat-ngram", type=int, default=3)
 
     args = parser.parse_args(argv)
     if args.command == "budget":
@@ -328,6 +338,7 @@ def main(argv: list[str] | None = None) -> None:
             temperature=args.temp,
             repetition_penalty=args.rep_penalty,
             frequency_penalty=args.freq_penalty,
+            no_repeat_ngram_size=args.no_repeat_ngram,
         )
 
 
