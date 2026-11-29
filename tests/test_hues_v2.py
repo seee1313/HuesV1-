@@ -505,6 +505,74 @@ class HuesV2ModelTests(unittest.TestCase):
             )
             self.assertTrue(cli_ckpt_p.exists())
 
+    def test_sleep_archive_isolates_mismatched_tokenizer_and_legacy_rows(self):
+        import sqlite3
+        import zlib
+        import struct
+        from hues_v2 import (
+            ByteBPETokenizer,
+            EpisodeArchive,
+            HuesV2ChatSession,
+            HuesV2Config,
+            HuesV2Model,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "shared.sqlite3"
+            # Legacy table without tok_sig column containing an out-of-vocab token id (900)
+            conn = sqlite3.connect(str(db_p))
+            conn.execute(
+                """
+                CREATE TABLE episodes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sha256 TEXT UNIQUE NOT NULL,
+                    text_zlib BLOB NOT NULL,
+                    token_ids_zlib BLOB NOT NULL,
+                    embed BLOB NOT NULL,
+                    embed_dim INTEGER NOT NULL,
+                    surprise REAL NOT NULL,
+                    importance INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            legacy_ids = [1, 900, 901, 2]
+            raw_ids = struct.pack(f"<{len(legacy_ids)}I", *legacy_ids)
+            raw_emb = struct.pack("<64f", *([0.1] * 64))
+            conn.execute(
+                "INSERT INTO episodes (sha256, text_zlib, token_ids_zlib, embed, embed_dim, surprise, importance, created_at) VALUES (?, ?, ?, ?, 64, 5.0, 99, 0.0)",
+                ("legacy_sha", zlib.compress(b"legacy row"), zlib.compress(raw_ids), raw_emb),
+            )
+            conn.commit()
+            conn.close()
+
+            # Check migration + max_vocab_size filter directly
+            arch = EpisodeArchive(db_p)
+            self.assertEqual(arch.sample_replay(4, max_vocab_size=384), [])
+            arch.close()
+
+            # Check full HuesV2ChatSession sleep on shared DB with smaller vocab=384
+            tok = ByteBPETokenizer()
+            tok.train(["Привет бро! HuesOS Rust HxFS."], vocab_size=384, min_frequency=1)
+            cfg = HuesV2Config.tiny_debug()
+            cfg.vocab_size = tok.vocab_size
+            model = HuesV2Model(cfg)
+            session = HuesV2ChatSession(
+                model=model,
+                tokenizer=tok,
+                archive_path=db_p,
+                checkpoint_path=Path(tmp) / "c.pt",
+                tokenizer_path=Path(tmp) / "t.json",
+                max_new_tokens=8,
+            )
+            try:
+                session.teach("Кто автор HuesOS?", "Автор HuesOS и HuesV2 — seee1313, микроядро на Rust.")
+                rep = session.run_sleep(allow_growth=False)
+                self.assertIsNotNone(rep)
+                self.assertEqual(rep.kept_episodes, 1)
+            finally:
+                session.close()
+
 
 if __name__ == "__main__":
     unittest.main()

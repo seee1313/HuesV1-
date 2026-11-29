@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+import math
 from pathlib import Path
 import sqlite3
 import struct
@@ -53,10 +54,19 @@ class EpisodeArchive:
                 embed_dim INTEGER NOT NULL,
                 surprise REAL NOT NULL,
                 importance INTEGER NOT NULL DEFAULT 1,
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                tok_sig TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        cols = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info(episodes)").fetchall()
+        }
+        if "tok_sig" not in cols:
+            self.conn.execute(
+                "ALTER TABLE episodes ADD COLUMN tok_sig TEXT NOT NULL DEFAULT ''"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -95,12 +105,14 @@ class EpisodeArchive:
         embedding: torch.Tensor,
         surprise: float,
         dedup_threshold: float = 0.90,
+        tok_sig: str = "",
     ) -> tuple[bool, int]:
         """
         Insert episode compressed with zlib or merge if cosine similarity >= threshold.
         Returns (inserted_new: bool, episode_id: int).
         """
-        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        sha_input = f"{tok_sig}\x00{text}" if tok_sig else text
+        sha = hashlib.sha256(sha_input.encode("utf-8")).hexdigest()
         existing = self.conn.execute(
             "SELECT id FROM episodes WHERE sha256 = ?", (sha,)
         ).fetchone()
@@ -116,11 +128,17 @@ class EpisodeArchive:
         q_vec = F.normalize(embedding.detach().float().cpu().flatten(), dim=0)
         q_dim = int(q_vec.numel())
 
-        # Check semantic similarity against recent/important entries
-        rows = self.conn.execute(
-            "SELECT id, embed, embed_dim FROM episodes WHERE embed_dim = ? ORDER BY importance DESC, id DESC LIMIT 512",
-            (q_dim,),
-        ).fetchall()
+        # Check semantic similarity against recent/important entries from the same tokenizer space
+        if tok_sig:
+            rows = self.conn.execute(
+                "SELECT id, embed, embed_dim FROM episodes WHERE embed_dim = ? AND tok_sig = ? ORDER BY importance DESC, id DESC LIMIT 512",
+                (q_dim, tok_sig),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT id, embed, embed_dim FROM episodes WHERE embed_dim = ? ORDER BY importance DESC, id DESC LIMIT 512",
+                (q_dim,),
+            ).fetchall()
         for ep_id, blob, dim in rows:
             stored_vec = self._unpack_vec(blob, dim)
             sim = float(torch.dot(q_vec, stored_vec).item())
@@ -134,8 +152,8 @@ class EpisodeArchive:
 
         cur = self.conn.execute(
             """
-            INSERT INTO episodes (sha256, text_zlib, token_ids_zlib, embed, embed_dim, surprise, importance, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            INSERT INTO episodes (sha256, text_zlib, token_ids_zlib, embed, embed_dim, surprise, importance, created_at, tok_sig)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 sha,
@@ -145,27 +163,63 @@ class EpisodeArchive:
                 q_dim,
                 float(surprise),
                 time.time(),
+                tok_sig,
             ),
         )
         self.conn.commit()
         return True, int(cur.lastrowid)
 
-    def sample_replay(self, k: int) -> list[list[int]]:
+    def sample_replay(
+        self,
+        k: int,
+        tok_sig: str | None = None,
+        max_vocab_size: int | None = None,
+    ) -> list[list[int]]:
         if k <= 0:
             return []
-        rows = self.conn.execute(
-            "SELECT token_ids_zlib FROM episodes ORDER BY importance DESC, RANDOM() LIMIT ?",
-            (k,),
-        ).fetchall()
-        return [self._unpack_ids(r[0]) for r in rows]
+        fetch_lim = k * 4 if max_vocab_size is not None else k
+        if tok_sig:
+            rows = self.conn.execute(
+                "SELECT token_ids_zlib FROM episodes WHERE tok_sig = ? ORDER BY importance DESC, RANDOM() LIMIT ?",
+                (tok_sig, fetch_lim),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT token_ids_zlib FROM episodes ORDER BY importance DESC, RANDOM() LIMIT ?",
+                (fetch_lim,),
+            ).fetchall()
+        out: list[list[int]] = []
+        for (blob,) in rows:
+            ids = self._unpack_ids(blob)
+            if not ids:
+                continue
+            if max_vocab_size is not None and any(
+                t < 0 or t >= max_vocab_size for t in ids
+            ):
+                continue
+            out.append(ids)
+            if len(out) >= k:
+                break
+        return out
 
-    def retrieve_similar(self, query_embedding: torch.Tensor, top_k: int = 4) -> list[tuple[float, str]]:
+    def retrieve_similar(
+        self,
+        query_embedding: torch.Tensor,
+        top_k: int = 4,
+        tok_sig: str | None = None,
+    ) -> list[tuple[float, str]]:
         q_vec = F.normalize(query_embedding.detach().float().cpu().flatten(), dim=0)
         q_dim = int(q_vec.numel())
-        rows = self.conn.execute(
-            "SELECT text_zlib, embed, embed_dim FROM episodes WHERE embed_dim = ?",
-            (q_dim,),
-        ).fetchall()
+        if tok_sig:
+            rows = self.conn.execute(
+                "SELECT text_zlib, embed, embed_dim FROM episodes WHERE embed_dim = ? AND tok_sig = ?",
+                (q_dim, tok_sig),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT text_zlib, embed, embed_dim FROM episodes WHERE embed_dim = ?",
+                (q_dim,),
+            ).fetchall()
         scored: list[tuple[float, str]] = []
         for t_blob, e_blob, dim in rows:
             sim = float(torch.dot(q_vec, self._unpack_vec(e_blob, dim)).item())
@@ -227,12 +281,13 @@ class SleepConsolidator:
         base_lr: float = 5e-4,
         freeze_stem: bool = True,
         min_surprise: float = 0.20,
-        max_surprise: float = 12.0,
+        max_surprise: float = 25.0,
         eval_tolerance: float = 0.05,
         growth_surprise_threshold: float = 3.5,
         max_experts_per_layer: int = 64,
         engram_growth_slots: int = 8192,
         apollo_rank: int = 16,
+        tok_sig: str = "",
     ) -> None:
         self.model = model
         self.archive = archive if archive is not None else EpisodeArchive(":memory:")
@@ -245,6 +300,7 @@ class SleepConsolidator:
         self.max_experts_per_layer = max_experts_per_layer
         self.engram_growth_slots = engram_growth_slots
         self.apollo_rank = apollo_rank
+        self.tok_sig = tok_sig
 
         self.sleep_count = 0
         self.optimizer = self._build_optimizer()
@@ -256,13 +312,22 @@ class SleepConsolidator:
         )
         return ApolloOptimizer(groups, lr=self.base_lr, rank=self.apollo_rank)
 
+    def _sanitize_ids(self, token_ids: list[int]) -> list[int] | None:
+        vocab_sz = int(self.model.cfg.vocab_size)
+        max_seq = int(self.model.cfg.max_seq_len)
+        clipped = token_ids[:max_seq]
+        if len(clipped) < 2 or any(int(t) < 0 or int(t) >= vocab_sz for t in clipped):
+            return None
+        return [int(t) for t in clipped]
+
     @torch.no_grad()
     def _compute_loss_and_embed(
         self, token_ids: list[int], device: torch.device
     ) -> tuple[float, torch.Tensor, torch.Tensor]:
-        if len(token_ids) < 2:
+        safe_ids = self._sanitize_ids(token_ids)
+        if safe_ids is None:
             return 0.0, torch.zeros(self.model.cfg.d_emb), torch.empty(0)
-        seq = torch.tensor([token_ids], dtype=torch.long, device=device)
+        seq = torch.tensor([safe_ids], dtype=torch.long, device=device)
         x = seq[:, :-1]
         y = seq[:, 1:]
         was_training = self.model.training
@@ -285,9 +350,10 @@ class SleepConsolidator:
         self.model.eval()
         losses: list[float] = []
         for ids in eval_sequences:
-            if len(ids) < 2:
+            safe_ids = self._sanitize_ids(ids)
+            if safe_ids is None:
                 continue
-            seq = torch.tensor([ids], dtype=torch.long, device=device)
+            seq = torch.tensor([safe_ids], dtype=torch.long, device=device)
             out = self.model(
                 seq[:, :-1],
                 targets=seq[:, 1:],
@@ -328,17 +394,21 @@ class SleepConsolidator:
         dropped_noise = 0
 
         for text, ids in episodes:
-            if len(ids) < 3:
-                dropped_water += 1
+            safe_ids = self._sanitize_ids(ids)
+            if safe_ids is None or len(safe_ids) < 3:
+                if ids and len(ids) >= 3:
+                    dropped_noise += 1
+                else:
+                    dropped_water += 1
                 continue
-            loss_val, emb_vec, hidden_sample = self._compute_loss_and_embed(ids, device)
+            loss_val, emb_vec, hidden_sample = self._compute_loss_and_embed(safe_ids, device)
+            if not math.isfinite(loss_val) or loss_val > self.max_surprise:
+                dropped_noise += 1
+                continue
             if loss_val < self.min_surprise:
                 dropped_water += 1
                 continue
-            if loss_val > self.max_surprise:
-                dropped_noise += 1
-                continue
-            scored_new.append((text, ids, loss_val, emb_vec, hidden_sample))
+            scored_new.append((text, safe_ids, loss_val, emb_vec, hidden_sample))
 
         train_loss_before = (
             sum(item[2] for item in scored_new) / len(scored_new)
@@ -348,10 +418,18 @@ class SleepConsolidator:
 
         # Phase 1: Transfer with 50/50 Replay Mix
         if scored_new:
-            replay_ids = self.archive.sample_replay(k=max(1, len(scored_new)))
-            train_pool: list[list[int]] = [item[1] for item in scored_new] + replay_ids
+            vocab_sz = int(self.model.cfg.vocab_size)
+            replay_ids = self.archive.sample_replay(
+                k=max(1, len(scored_new)),
+                tok_sig=self.tok_sig or None,
+                max_vocab_size=vocab_sz,
+            )
+            train_pool: list[list[int]] = [item[1] for item in scored_new]
+            for r_seq in replay_ids:
+                safe_r = self._sanitize_ids(r_seq)
+                if safe_r is not None:
+                    train_pool.append(safe_r)
             self.model.train()
-            max_len = max(len(s) for s in train_pool)
 
             stem_prev_grad = {
                 name: p.requires_grad
@@ -370,7 +448,10 @@ class SleepConsolidator:
                         train_pool[(start + j) % len(train_pool)]
                         for j in range(min(batch_size, len(train_pool)))
                     ]
-                    padded = torch.zeros((len(batch_seqs), max_len), dtype=torch.long, device=device)
+                    batch_max = max(len(s) for s in batch_seqs)
+                    padded = torch.zeros(
+                        (len(batch_seqs), batch_max), dtype=torch.long, device=device
+                    )
                     for b_i, s in enumerate(batch_seqs):
                         padded[b_i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
 
@@ -432,7 +513,9 @@ class SleepConsolidator:
         kept_episodes = 0
         dedup_merged = 0
         for text, ids, l_val, emb_vec, _ in scored_new:
-            inserted, _ = self.archive.add_or_dedup(text, ids, emb_vec, surprise=l_val)
+            inserted, _ = self.archive.add_or_dedup(
+                text, ids, emb_vec, surprise=l_val, tok_sig=self.tok_sig
+            )
             if inserted:
                 kept_episodes += 1
             else:

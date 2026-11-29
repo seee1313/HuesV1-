@@ -42,12 +42,14 @@ class HuesV2ChatSession:
         self.speculative = speculative
 
         self.archive = EpisodeArchive(archive_path)
+        self.tok_sig = tokenizer.signature()
         self.sleep = SleepConsolidator(
             model,
             archive=self.archive,
-            base_lr=5e-4,
+            base_lr=1e-3,
             freeze_stem=True,
             apollo_rank=min(16, max(4, model.cfg.d_cortex // 16)),
+            tok_sig=self.tok_sig,
         )
         self.working_buffer: list[tuple[str, list[int]]] = []
         self.working_tokens = 0
@@ -68,7 +70,9 @@ class HuesV2ChatSession:
         ids = self.tokenizer.encode(text, add_bos=True)
         x = torch.tensor([ids], dtype=torch.long)
         analysis = self.model.analyze_prompt(x)
-        memories = self.archive.retrieve_similar(analysis["assoc_query"][0], top_k=3)
+        memories = self.archive.retrieve_similar(
+            analysis["assoc_query"][0], top_k=3, tok_sig=self.tok_sig
+        )
         return {
             "top_tags": analysis["top_tags"],
             "loops_used": analysis["loops_used"],
@@ -131,7 +135,7 @@ class HuesV2ChatSession:
         rep = self.sleep.run_sleep_cycle(
             self.working_buffer,
             eval_sequences=self.eval_anchors or None,
-            steps_per_cycle=4,
+            steps_per_cycle=12,
             batch_size=2,
             allow_growth=allow_growth,
         )
@@ -145,8 +149,10 @@ class HuesV2ChatSession:
         analysis = self.model.analyze_prompt(torch.tensor([user_ids], dtype=torch.long))
         recalled = [
             (sim, txt)
-            for sim, txt in self.archive.retrieve_similar(analysis["assoc_query"][0], top_k=2)
-            if sim > 0.45
+            for sim, txt in self.archive.retrieve_similar(
+                analysis["assoc_query"][0], top_k=2, tok_sig=self.tok_sig
+            )
+            if sim > 0.75
         ]
 
         ctx_str = ""
