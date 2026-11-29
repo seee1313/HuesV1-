@@ -1,6 +1,7 @@
 """Lossless byte-level BPE tokenizer for Russian, English, and source code."""
 
 from collections import Counter, defaultdict
+import hashlib
 import heapq
 import json
 from pathlib import Path
@@ -78,6 +79,20 @@ class ByteBPETokenizer:
     @property
     def vocab_size(self) -> int:
         return len(self.token_to_id)
+
+    def signature(self) -> str:
+        """Deterministic compact fingerprint of this tokenizer's token ID mapping."""
+        h = hashlib.sha256()
+        h.update(str(self.vocab_size).encode("ascii"))
+        for tok in self.special_tokens:
+            h.update(b"\x00")
+            h.update(tok.encode("utf-8"))
+        for a, b in self.merges:
+            h.update(b"\x00")
+            h.update(a.encode("utf-8"))
+            h.update(b"\x01")
+            h.update(b.encode("utf-8"))
+        return h.hexdigest()[:16]
 
     @property
     def pad_id(self) -> int:
