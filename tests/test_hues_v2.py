@@ -786,6 +786,53 @@ class HuesV2ModelTests(unittest.TestCase):
             )
             self.assertTrue(bench_rep.exists())
 
+    def test_fetch_wikipedia_ru_requests_exintro_and_exlimit(self):
+        import json
+        from unittest.mock import patch
+        from hues_v2.datasets import fetch_wikipedia_ru
+
+        seen_urls = []
+        fake_payload = {
+            "query": {
+                "pages": {
+                    str(i): {
+                        "title": f"Статья_{i}",
+                        "extract": (
+                            f"Подробное описание темы номер {i} на чистом русском языке. "
+                            "Разработка операционных систем и языковых моделей требует аккуратной "
+                            "архитектуры, тестирования модулей и точного контроля памяти. "
+                        ) * 2,
+                    }
+                    for i in range(10)
+                }
+            }
+        }
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=15.0):
+            seen_urls.append(req.full_url)
+            return _FakeResp(json.dumps(fake_payload, ensure_ascii=False).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            chunks = fetch_wikipedia_ru(target_chunks=8, timeout=5.0)
+
+        self.assertEqual(len(chunks), 8)
+        self.assertTrue(seen_urls)
+        self.assertIn("exintro=1", seen_urls[0])
+        self.assertIn("exlimit=20", seen_urls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
