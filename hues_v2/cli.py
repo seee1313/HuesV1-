@@ -1,20 +1,24 @@
-"""CLI utilities for HuesV2: budget, smoke, HuesOS corpus prep, tokenizer, training, and chat."""
+"""CLI utilities for HuesV2: budget, smoke, datasets, training, benchmarking, arena & chat."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import tempfile
 import torch
 
 from .apollo import ApolloOptimizer
+from .baseline import BaselineConfig, BaselineGPT, load_any_checkpoint
+from .benchmark import evaluate_model_benchmarks, format_benchmark_comparison
 from .chat import run_interactive_chat
 from .config import HuesV2Config
 from .data_huesos import build_huesos_qa_chunks, collect_huesos_corpus
+from .datasets import build_balanced_dataset
 from .model import HuesV2Model
 from .sleep import EpisodeArchive, SleepConsolidator
 from .tags import infer_tags_from_text, tags_to_multihot
 from .tokenizer import ByteBPETokenizer
-from .trainer import HuesV2Trainer, TrainConfig, load_training_samples
+from .trainer import HuesV2Trainer, TrainConfig, load_training_samples, resolve_device
 
 
 def _get_preset(name: str) -> HuesV2Config:
@@ -27,6 +31,13 @@ def _get_preset(name: str) -> HuesV2Config:
     if name == "tiny":
         return HuesV2Config.tiny_debug()
     raise ValueError(f"Unknown preset: {name}")
+
+
+def _configure_threads(threads: int = 0) -> None:
+    if threads and threads > 0:
+        torch.set_num_threads(threads)
+    else:
+        torch.set_num_threads(min(8, os.cpu_count() or 6))
 
 
 def cmd_budget(preset: str) -> None:
@@ -57,7 +68,7 @@ def cmd_budget(preset: str) -> None:
 
 
 def cmd_smoke() -> None:
-    torch.set_num_threads(min(6, os.cpu_count() or 6))
+    _configure_threads(0)
     cfg = HuesV2Config.tiny_debug()
     samples = [
         "<user> Привет, расскажи что такое HuesOS? <assistant> HuesOS это микроядерная ОС на Rust с IOMMU и HxFS v7.",
@@ -162,7 +173,30 @@ def cmd_prepare_huesos(
     )
 
 
-def cmd_train_tok(corpus_paths: list[str], out_path: str, vocab_size: int, min_freq: int) -> None:
+def cmd_prepare_dataset(args: argparse.Namespace) -> None:
+    stats = build_balanced_dataset(
+        out_path=args.out,
+        ru_paths=args.ru,
+        rust_paths=args.rust,
+        huesos_path=args.huesos,
+        with_builtin=not args.no_builtin,
+        download_ru=args.download_ru,
+        download_rust_repos=args.download_rust,
+        ru_ratio=args.ru_ratio,
+        max_total_chunks=args.max_chunks,
+        seed=args.seed,
+    )
+    print(
+        f"Prepared balanced dataset -> {stats['out_path']} | "
+        f"chunks={stats['total_chunks']} (ru={stats['ru_chunks']} [uniq {stats['unique_ru']}], "
+        f"rust={stats['rust_chunks']} [uniq {stats['unique_rust']}]) | "
+        f"char_share: RU={stats['ru_chars_pct']:.1f}% / Rust={stats['rust_chars_pct']:.1f}% | "
+        f"dedup={stats['dropped_duplicates']} leaked_dropped={stats['dropped_benchmark_leaks']}",
+        flush=True,
+    )
+
+
+def _read_texts_for_tok(corpus_paths: list[str]) -> list[str]:
     texts: list[str] = []
     for cp in corpus_paths:
         p = Path(cp)
@@ -180,7 +214,11 @@ def cmd_train_tok(corpus_paths: list[str], out_path: str, vocab_size: int, min_f
                         texts.append(raw)
                 else:
                     texts.append(raw)
+    return texts
 
+
+def cmd_train_tok(corpus_paths: list[str], out_path: str, vocab_size: int, min_freq: int) -> None:
+    texts = _read_texts_for_tok(corpus_paths)
     print(f"Training ByteBPETokenizer (target_vocab={vocab_size}) on {len(texts)} docs...", flush=True)
     tok = ByteBPETokenizer()
     tok.train(
@@ -195,57 +233,111 @@ def cmd_train_tok(corpus_paths: list[str], out_path: str, vocab_size: int, min_f
     print(f"Trained ByteBPETokenizer (vocab={tok.vocab_size}) on {len(texts)} docs -> {out_path}", flush=True)
 
 
-def cmd_train(args: argparse.Namespace) -> None:
-    torch.set_num_threads(min(6, os.cpu_count() or 6))
-    cfg = _get_preset(args.preset)
-    corpus_paths = args.corpus if isinstance(args.corpus, list) else [args.corpus]
-
-    tok_path = Path(args.tok)
+def _load_or_train_tok(
+    tok_path: Path,
+    corpus_paths: list[str],
+    target_vocab_size: int,
+    min_freq: int = 2,
+) -> ByteBPETokenizer:
     if tok_path.exists():
-        tok = ByteBPETokenizer.load(tok_path)
-        if tok.vocab_size != cfg.vocab_size:
-            print(f"Adjusting cfg.vocab_size {cfg.vocab_size} -> {tok.vocab_size} to match {tok_path}", flush=True)
-            cfg.vocab_size = tok.vocab_size
-    else:
-        tok = ByteBPETokenizer()
-        raw_lines: list[str] = []
-        for cp in corpus_paths:
-            raw_lines.extend(Path(cp).read_text(encoding="utf-8", errors="ignore").splitlines())
-            if len(raw_lines) >= 2000:
-                break
-        tok.train(raw_lines[:2000], vocab_size=cfg.vocab_size, min_frequency=1)
-        tok.save(tok_path)
-        print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}", flush=True)
+        return ByteBPETokenizer.load(tok_path)
+    texts = _read_texts_for_tok(corpus_paths)
+    tok = ByteBPETokenizer()
+    tok.train(texts[:8000], vocab_size=target_vocab_size, min_frequency=min_freq)
+    tok.save(tok_path)
+    print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}", flush=True)
+    return tok
 
-    if args.resume and Path(args.resume).exists():
-        model, meta = HuesV2Model.load_checkpoint(args.resume)
-        print(f"Resumed checkpoint {args.resume} (meta={meta})", flush=True)
-    else:
-        model = HuesV2Model(cfg)
-        print(f"Initialized HuesV2 ({args.preset}: {model.parameter_report()['total']:,} params)", flush=True)
 
+def _load_all_samples(
+    corpus_paths: list[str],
+    tok: ByteBPETokenizer,
+    num_tags: int,
+    seq_len: int,
+    use_cache: bool,
+) -> list:
     samples = []
     for cp in corpus_paths:
         print(f"Tokenizing corpus {cp}...", flush=True)
         part = load_training_samples(
             cp,
             tokenizer=tok,
-            num_tags=cfg.num_tags,
-            seq_len=args.seq_len,
+            num_tags=num_tags,
+            seq_len=seq_len,
+            use_cache=use_cache,
         )
         print(f"  -> {len(part)} chunks from {cp}", flush=True)
         samples.extend(part)
-    print(f"Loaded {len(samples)} total training chunks (seq_len<={args.seq_len})", flush=True)
+    print(f"Loaded {len(samples)} total training chunks (seq_len<={seq_len})", flush=True)
+    return samples
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    _configure_threads(args.threads)
+    cfg = _get_preset(args.preset)
+    cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+    corpus_paths = args.corpus if isinstance(args.corpus, list) else [args.corpus]
+
+    pack = bool(args.pack or args.fast)
+    cache_tok = bool(args.cache_tok or args.fast)
+    mtp_every = args.mtp_every if args.mtp_every is not None else (3 if args.fast else 1)
+    stem_loops = args.stem_loops if args.stem_loops is not None else (2 if args.fast else None)
+
+    tok_path = Path(args.tok)
+    tok = _load_or_train_tok(tok_path, corpus_paths, cfg.vocab_size, min_freq=1)
+    if tok.vocab_size != cfg.vocab_size:
+        print(f"Adjusting cfg.vocab_size {cfg.vocab_size} -> {tok.vocab_size} to match {tok_path}", flush=True)
+        cfg.vocab_size = tok.vocab_size
+
+    if args.resume and Path(args.resume).exists():
+        model, meta = load_any_checkpoint(args.resume)
+        if tok.vocab_size > model.cfg.vocab_size:
+            raise ValueError(
+                f"Tokenizer vocab ({tok.vocab_size}) exceeds checkpoint vocab ({model.cfg.vocab_size})"
+            )
+        if hasattr(model.cfg, "use_grad_checkpoint"):
+            model.cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+        print(f"Resumed checkpoint {args.resume} ({model.__class__.__name__}, meta={meta})", flush=True)
+    elif args.baseline:
+        b_cfg = BaselineConfig.from_hues_config(cfg, match=args.baseline_match)
+        model = BaselineGPT(b_cfg)
+        print(
+            f"Initialized BaselineGPT (match={args.baseline_match}: {model.parameter_report()['total']:,} params, layers={b_cfg.n_layers})",
+            flush=True,
+        )
+    else:
+        model = HuesV2Model(cfg)
+        rep = model.parameter_report()
+        print(
+            f"Initialized HuesV2 ({args.preset}: {rep['total']:,} total, {rep['active_stem_plus_cortex']:,} active)",
+            flush=True,
+        )
+
+    samples = _load_all_samples(
+        corpus_paths,
+        tok=tok,
+        num_tags=cfg.num_tags,
+        seq_len=args.seq_len,
+        use_cache=cache_tok,
+    )
 
     tcfg = TrainConfig(
         max_steps=args.steps,
+        max_seconds=args.max_seconds,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum,
         seq_len=args.seq_len,
         lr=args.lr,
         apollo_rank=args.apollo_rank,
+        optimizer_type=args.opt,
         freeze_stem=args.freeze_stem,
         use_bfloat16=args.bf16,
+        amp_mode=args.amp,
+        device=args.device,
+        pack_sequences=pack,
+        mtp_every=mtp_every,
+        stem_loops=stem_loops,
+        use_compile=args.compile,
         eval_interval=args.eval_interval,
         save_interval=args.save_interval,
         log_interval=args.log_interval,
@@ -269,6 +361,158 @@ def cmd_train(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_bench(args: argparse.Namespace) -> None:
+    _configure_threads(args.threads)
+    dev = resolve_device(args.device)
+    tok = ByteBPETokenizer.load(args.tok)
+
+    results = []
+    model_a, _ = load_any_checkpoint(args.ckpt, map_location=dev)
+    res_a = evaluate_model_benchmarks(model_a, tok, suite=args.suite, device=dev)
+    res_a["label"] = Path(args.ckpt).stem
+    results.append(res_a)
+
+    if args.baseline:
+        model_b, _ = load_any_checkpoint(args.baseline, map_location=dev)
+        res_b = evaluate_model_benchmarks(model_b, tok, suite=args.suite, device=dev)
+        res_b["label"] = Path(args.baseline).stem
+        results.append(res_b)
+
+    print(format_benchmark_comparison(results), flush=True)
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Saved JSON report -> {out_p}", flush=True)
+
+
+def cmd_arena(args: argparse.Namespace) -> None:
+    _configure_threads(args.threads)
+    cfg = _get_preset(args.preset)
+    dev = resolve_device(args.device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        corpus_paths = list(args.corpus) if args.corpus else []
+        if not corpus_paths:
+            builtin_jsonl = tmp_path / "builtin_balanced.jsonl"
+            st = build_balanced_dataset(builtin_jsonl, with_builtin=True, ru_ratio=0.5)
+            print(
+                f"Arena auto-corpus: {st['total_chunks']} chunks "
+                f"(RU={st['ru_chars_pct']:.1f}% / Rust={st['rust_chars_pct']:.1f}%)",
+                flush=True,
+            )
+            corpus_paths = [str(builtin_jsonl)]
+
+        tok_path = Path(args.tok) if args.tok else (tmp_path / "arena_tok.json")
+        tok = _load_or_train_tok(tok_path, corpus_paths, cfg.vocab_size, min_freq=1)
+        if tok.vocab_size != cfg.vocab_size:
+            cfg.vocab_size = tok.vocab_size
+
+        samples = _load_all_samples(
+            corpus_paths,
+            tok=tok,
+            num_tags=cfg.num_tags,
+            seq_len=args.seq_len,
+            use_cache=bool(args.cache_tok or args.fast),
+        )
+
+        pack = bool(args.pack or args.fast)
+        mtp_every = args.mtp_every if args.mtp_every is not None else (3 if args.fast else 1)
+        stem_loops = args.stem_loops if args.stem_loops is not None else (2 if args.fast else None)
+
+        torch.manual_seed(args.seed)
+        hues_model = HuesV2Model(cfg)
+        b_cfg = BaselineConfig.from_hues_config(cfg, match=args.baseline_match)
+        torch.manual_seed(args.seed)
+        base_model = BaselineGPT(b_cfg)
+
+        out_dir = Path(args.out_dir) if args.out_dir else None
+        if out_dir:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if args.tok is None:
+                tok.save(out_dir / "arena_tok.json")
+
+        print(
+            f"\n=== Arena Matchup ({args.preset}) ===\n"
+            f"  [1] HuesV2:      {hues_model.parameter_report()['total']:,} total / "
+            f"{hues_model.parameter_report()['active_stem_plus_cortex']:,} active\n"
+            f"  [2] BaselineGPT: {base_model.parameter_report()['total']:,} dense "
+            f"(match={args.baseline_match}, layers={b_cfg.n_layers})",
+            flush=True,
+        )
+
+        common_tcfg = dict(
+            max_steps=args.steps,
+            max_seconds=args.budget_seconds,
+            batch_size=args.batch_size,
+            grad_accum_steps=args.grad_accum,
+            seq_len=args.seq_len,
+            lr=args.lr,
+            apollo_rank=args.apollo_rank,
+            amp_mode=args.amp,
+            device=args.device,
+            pack_sequences=pack,
+            use_compile=args.compile,
+            eval_interval=max(1, args.steps),
+            save_interval=0,
+            log_interval=max(1, min(20, args.steps // 5)),
+            seed=args.seed,
+        )
+
+        print("\n>>> Training HuesV2...", flush=True)
+        h_trainer = HuesV2Trainer(
+            hues_model,
+            TrainConfig(
+                **common_tcfg,
+                optimizer_type=args.opt,
+                mtp_every=mtp_every,
+                stem_loops=stem_loops,
+            ),
+            pad_id=tok.pad_id,
+        )
+        h_sum = h_trainer.train(
+            samples,
+            checkpoint_path=(out_dir / "arena_hues_v2.pt") if out_dir else None,
+            log_fn=lambda r: print(
+                f"  [HuesV2 step {r['step']:>4}] loss={r['loss']:.3f} cortex={r['cortex_loss']:.3f}",
+                flush=True,
+            ),
+        )
+
+        print("\n>>> Training BaselineGPT...", flush=True)
+        b_opt = args.baseline_opt or args.opt
+        b_trainer = HuesV2Trainer(
+            base_model,
+            TrainConfig(**common_tcfg, optimizer_type=b_opt),
+            pad_id=tok.pad_id,
+        )
+        b_sum = b_trainer.train(
+            samples,
+            checkpoint_path=(out_dir / "arena_baseline.pt") if out_dir else None,
+            log_fn=lambda r: print(
+                f"  [BaseGPT step {r['step']:>4}] loss={r['loss']:.3f}",
+                flush=True,
+            ),
+        )
+
+        h_bench = evaluate_model_benchmarks(hues_model, tok, suite=args.suite, device=dev)
+        h_bench["label"] = f"HuesV2 ({args.opt})"
+        h_bench["train_summary"] = {k: v for k, v in h_sum.items() if k != "history"}
+
+        b_bench = evaluate_model_benchmarks(base_model, tok, suite=args.suite, device=dev)
+        b_bench["label"] = f"BaselineGPT ({b_opt})"
+        b_bench["train_summary"] = {k: v for k, v in b_sum.items() if k != "history"}
+
+        results = [h_bench, b_bench]
+        print("\n" + format_benchmark_comparison(results), flush=True)
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"Saved JSON report -> {out_p}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="HuesV2 architecture CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -284,29 +528,92 @@ def main(argv: list[str] | None = None) -> None:
     p_prep.add_argument("--max-chars", type=int, default=1600)
     p_prep.add_argument("--no-qa", action="store_true", help="Skip synthesized <user>/<assistant> Q&A pairs")
 
+    p_ds = sub.add_parser("prepare-dataset", help="Build balanced RU + Rust JSONL corpus (with optional downloads)")
+    p_ds.add_argument("--out", default="hues_v2_dataset.jsonl", help="Output balanced JSONL path")
+    p_ds.add_argument("--ru", nargs="*", default=[], help="Local Russian .txt/.jsonl/.md files or dirs")
+    p_ds.add_argument("--rust", nargs="*", default=[], help="Local Rust .rs/.jsonl/.md files or dirs")
+    p_ds.add_argument("--huesos", default=None, help="Optional local HuesOS repo path")
+    p_ds.add_argument("--no-builtin", action="store_true", help="Exclude built-in clean RU + Rust samples")
+    p_ds.add_argument("--download-ru", type=int, default=0, help="Fetch N Russian Wikipedia extracts")
+    p_ds.add_argument("--download-rust", nargs="*", default=[], help="Fetch public GitHub Rust repos (e.g. rust-lang/rustlings)")
+    p_ds.add_argument("--ru-ratio", type=float, default=0.5, help="Target fraction of Russian chunks (default 0.5)")
+    p_ds.add_argument("--max-chunks", type=int, default=8000)
+    p_ds.add_argument("--seed", type=int, default=42)
+
     p_tok = sub.add_parser("train-tok", help="Train ByteBPETokenizer on JSONL or text corpus")
     p_tok.add_argument("corpus", nargs="+", help="One or more paths to .jsonl or .txt files")
     p_tok.add_argument("--out", default="hues_v2_tokenizer.json")
     p_tok.add_argument("--vocab-size", type=int, default=32768)
     p_tok.add_argument("--min-freq", type=int, default=2)
 
-    p_train = sub.add_parser("train", help="Train HuesV2 model with APOLLO + Cosine LR")
+    p_train = sub.add_parser("train", help="Train HuesV2 or BaselineGPT with APOLLO/AdamW + Cosine LR")
     p_train.add_argument("corpus", nargs="+", help="One or more paths to .jsonl or .txt files")
-    p_train.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
+    p_train.add_argument("--preset", choices=["tiny", "small", "500m", "1b"], default="small")
     p_train.add_argument("--tok", default="hues_v2_tokenizer.json")
     p_train.add_argument("--out", default="hues_v2.pt")
     p_train.add_argument("--resume", default=None)
     p_train.add_argument("--steps", type=int, default=100)
+    p_train.add_argument("--max-seconds", type=float, default=0.0)
     p_train.add_argument("--batch-size", type=int, default=2)
     p_train.add_argument("--grad-accum", type=int, default=1)
     p_train.add_argument("--seq-len", type=int, default=256)
     p_train.add_argument("--lr", type=float, default=1e-3)
     p_train.add_argument("--apollo-rank", type=int, default=16)
+    p_train.add_argument("--opt", choices=["apollo", "adamw"], default="apollo")
     p_train.add_argument("--freeze-stem", action="store_true")
     p_train.add_argument("--bf16", action="store_true")
+    p_train.add_argument("--amp", choices=["auto", "bf16", "fp16", "none"], default="auto")
+    p_train.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p_train.add_argument("--threads", type=int, default=0)
+    p_train.add_argument("--pack", action="store_true", help="Pack short chunks to eliminate <pad> waste")
+    p_train.add_argument("--cache-tok", action="store_true", help="Cache tokenized corpus to disk")
+    p_train.add_argument("--mtp-every", type=int, default=None, help="Run MTP head every N steps")
+    p_train.add_argument("--stem-loops", type=int, default=None, help="Override Stem loops during train")
+    p_train.add_argument("--grad-checkpoint", action="store_true")
+    p_train.add_argument("--compile", action="store_true")
+    p_train.add_argument("--fast", action="store_true", help="Enable fast CPU preset (--pack --cache-tok --mtp-every 3 --stem-loops 2)")
+    p_train.add_argument("--baseline", action="store_true", help="Train dense BaselineGPT instead of HuesV2")
+    p_train.add_argument("--baseline-match", choices=["active", "total"], default="active")
     p_train.add_argument("--eval-interval", type=int, default=25)
     p_train.add_argument("--save-interval", type=int, default=50)
     p_train.add_argument("--log-interval", type=int, default=5)
+
+    p_bench = sub.add_parser("bench", help="Evaluate HuesV2 (and optional BaselineGPT) on RU Grammar & Rust Coding")
+    p_bench.add_argument("--ckpt", required=True, help="Primary model checkpoint (.pt)")
+    p_bench.add_argument("--baseline", default=None, help="Optional second checkpoint to compare side-by-side")
+    p_bench.add_argument("--tok", required=True, help="Tokenizer JSON path")
+    p_bench.add_argument("--suite", choices=["all", "ru", "rust"], default="all")
+    p_bench.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p_bench.add_argument("--threads", type=int, default=0)
+    p_bench.add_argument("--json-out", default=None)
+
+    p_arena = sub.add_parser("arena", help="Train HuesV2 vs BaselineGPT under identical budget and benchmark both")
+    p_arena.add_argument("corpus", nargs="*", help="Optional .jsonl/.txt paths (defaults to built-in balanced RU+Rust)")
+    p_arena.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
+    p_arena.add_argument("--tok", default=None, help="Optional tokenizer path (trains fresh if omitted/missing)")
+    p_arena.add_argument("--steps", type=int, default=200)
+    p_arena.add_argument("--budget-seconds", type=float, default=0.0, help="Optional equal wall-clock cap per model (s)")
+    p_arena.add_argument("--batch-size", type=int, default=4)
+    p_arena.add_argument("--grad-accum", type=int, default=1)
+    p_arena.add_argument("--seq-len", type=int, default=192)
+    p_arena.add_argument("--lr", type=float, default=1.2e-3)
+    p_arena.add_argument("--apollo-rank", type=int, default=16)
+    p_arena.add_argument("--opt", choices=["apollo", "adamw"], default="apollo")
+    p_arena.add_argument("--baseline-opt", choices=["apollo", "adamw"], default=None)
+    p_arena.add_argument("--baseline-match", choices=["active", "total"], default="active")
+    p_arena.add_argument("--suite", choices=["all", "ru", "rust"], default="all")
+    p_arena.add_argument("--amp", choices=["auto", "bf16", "fp16", "none"], default="auto")
+    p_arena.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p_arena.add_argument("--threads", type=int, default=0)
+    p_arena.add_argument("--pack", action="store_true")
+    p_arena.add_argument("--cache-tok", action="store_true")
+    p_arena.add_argument("--mtp-every", type=int, default=None)
+    p_arena.add_argument("--stem-loops", type=int, default=None)
+    p_arena.add_argument("--compile", action="store_true")
+    p_arena.add_argument("--fast", action="store_true")
+    p_arena.add_argument("--out-dir", default=None)
+    p_arena.add_argument("--json-out", default=None)
+    p_arena.add_argument("--seed", type=int, default=42)
 
     p_chat = sub.add_parser("chat", help="Launch interactive HuesV2 chat with sleep consolidation")
     p_chat.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
@@ -325,10 +632,16 @@ def main(argv: list[str] | None = None) -> None:
         cmd_smoke()
     elif args.command == "prepare-huesos":
         cmd_prepare_huesos(args.repo_path, args.out, args.max_chars, with_qa=not args.no_qa)
+    elif args.command == "prepare-dataset":
+        cmd_prepare_dataset(args)
     elif args.command == "train-tok":
         cmd_train_tok(args.corpus, args.out, args.vocab_size, args.min_freq)
     elif args.command == "train":
         cmd_train(args)
+    elif args.command == "bench":
+        cmd_bench(args)
+    elif args.command == "arena":
+        cmd_arena(args)
     elif args.command == "chat":
         run_interactive_chat(
             preset=args.preset,

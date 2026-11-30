@@ -1,6 +1,7 @@
-"""Memory-efficient training pipeline for HuesV2 (APOLLO + Nested LR + Cosine schedule)."""
+"""Memory-efficient training pipeline for HuesV2 & BaselineGPT (APOLLO/AdamW + Packing + CPU/CUDA)."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -8,9 +9,9 @@ import random
 import time
 
 import torch
+import torch.nn as nn
 
-from .apollo import ApolloOptimizer
-from .model import HuesV2Model
+from .apollo import ApolloOptimizer, clip_grad_norm_safe
 from .sleep import build_nested_param_groups
 from .tags import infer_tags_from_text, tags_to_multihot
 from .tokenizer import ByteBPETokenizer
@@ -19,6 +20,7 @@ from .tokenizer import ByteBPETokenizer
 @dataclass
 class TrainConfig:
     max_steps: int = 100
+    max_seconds: float = 0.0
     batch_size: int = 2
     grad_accum_steps: int = 1
     seq_len: int = 256
@@ -26,14 +28,83 @@ class TrainConfig:
     min_lr_ratio: float = 0.1
     warmup_steps: int = 10
     apollo_rank: int = 16
+    optimizer_type: str = "apollo"  # "apollo" or "adamw"
+    weight_decay: float = 0.01
     freeze_stem: bool = False
     nested_lr: bool = False
     use_bfloat16: bool = False
+    amp_mode: str = "auto"  # "auto", "bf16", "fp16", "none"
+    device: str = "auto"  # "auto", "cpu", "cuda"
+    pack_sequences: bool = False
+    mtp_every: int = 1
+    stem_loops: int | None = None
+    use_compile: bool = False
     eval_interval: int = 25
     save_interval: int = 50
     log_interval: int = 5
     val_fraction: float = 0.1
     seed: int = 42
+
+
+def resolve_device(device_spec: str = "auto") -> torch.device:
+    spec = (device_spec or "auto").lower()
+    if spec == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if spec == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested via --device cuda, but torch.cuda.is_available() is False")
+    return torch.device(spec)
+
+
+def pack_training_samples(
+    samples: list[tuple[list[int], torch.Tensor]],
+    seq_len: int = 256,
+    seed: int = 42,
+) -> list[tuple[list[int], torch.Tensor]]:
+    """
+    Pack variable-length tokenized documents into dense sequences up to seq_len
+    to eliminate wasted <pad> compute while keeping per-token tag supervision.
+    """
+    if not samples or seq_len < 8:
+        return list(samples)
+
+    rng = random.Random(seed)
+    order = list(range(len(samples)))
+    rng.shuffle(order)
+
+    packed: list[tuple[list[int], torch.Tensor]] = []
+    cur_ids: list[int] = []
+    cur_tags: list[torch.Tensor] = []
+
+    def _expand_tags(ids_len: int, t: torch.Tensor) -> torch.Tensor:
+        if t.ndim == 2:
+            return t[:ids_len]
+        return t.unsqueeze(0).expand(ids_len, -1)
+
+    for idx in order:
+        ids, t_vec = samples[idx]
+        if len(ids) < 3:
+            continue
+        if len(ids) > seq_len:
+            ids = ids[:seq_len]
+        t_seq = _expand_tags(len(ids), t_vec)
+
+        if cur_ids and len(cur_ids) + len(ids) > seq_len:
+            if len(cur_ids) >= 3:
+                packed.append((cur_ids, torch.cat(cur_tags, dim=0)))
+            cur_ids = []
+            cur_tags = []
+
+        cur_ids.extend(ids)
+        cur_tags.append(t_seq)
+        if len(cur_ids) >= seq_len - 4:
+            packed.append((cur_ids[:seq_len], torch.cat(cur_tags, dim=0)[:seq_len]))
+            cur_ids = []
+            cur_tags = []
+
+    if len(cur_ids) >= 3:
+        packed.append((cur_ids, torch.cat(cur_tags, dim=0)))
+
+    return packed if packed else list(samples)
 
 
 def load_training_samples(
@@ -42,13 +113,29 @@ def load_training_samples(
     num_tags: int,
     seq_len: int = 256,
     max_chunks: int | None = None,
+    use_cache: bool = False,
 ) -> list[tuple[list[int], torch.Tensor]]:
     """
-    Load JSONL (from prepare-huesos) or plain text file into tokenized chunks + anchor tags.
+    Load JSONL (from prepare-huesos / prepare-dataset) or plain text file
+    into tokenized chunks + anchor tags, with optional disk token cache.
     """
     p = Path(corpus_path)
     if not p.exists():
         raise FileNotFoundError(f"Corpus file not found: {corpus_path}")
+
+    cache_file: Path | None = None
+    stat = p.stat()
+    cache_key = f"{tokenizer.signature()}_{num_tags}_{seq_len}_{max_chunks}_{stat.st_size}_{int(stat.st_mtime)}"
+    cache_hash = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:12]
+    if use_cache:
+        cache_file = p.with_name(f".{p.name}.{cache_hash}.tokcache.pt")
+        if cache_file.exists():
+            try:
+                cached = torch.load(cache_file, map_location="cpu", weights_only=True)
+                if isinstance(cached, list):
+                    return cached
+            except Exception:
+                pass
 
     samples: list[tuple[list[int], torch.Tensor]] = []
     with p.open("r", encoding="utf-8", errors="ignore") as f:
@@ -86,41 +173,104 @@ def load_training_samples(
                     if len(chunk) >= 4:
                         samples.append((chunk, tag_vec))
                     if max_chunks is not None and len(samples) >= max_chunks:
-                        return samples
+                        break
             if max_chunks is not None and len(samples) >= max_chunks:
-                return samples
+                break
+
+    if use_cache and cache_file is not None and samples:
+        try:
+            torch.save(samples, cache_file)
+        except OSError:
+            pass
     return samples
 
 
+def _ensure_dense_embeddings_for_adamw(model: nn.Module) -> None:
+    """Convert any sparse Embedding modules to dense when AdamW is explicitly selected."""
+    for mod in model.modules():
+        if isinstance(mod, nn.Embedding) and mod.sparse:
+            mod.sparse = False
+
+
 class HuesV2Trainer:
-    """Streaming trainer for Stem + Cortex with APOLLO optimizer & validation PPL tracking."""
+    """Streaming trainer for HuesV2Model & BaselineGPT with APOLLO/AdamW & validation PPL tracking."""
 
     def __init__(
         self,
-        model: HuesV2Model,
+        model: nn.Module,
         cfg: TrainConfig,
         pad_id: int = 0,
     ) -> None:
-        self.model = model
         self.cfg = cfg
         self.pad_id = pad_id
         self.global_step = 0
 
-        if cfg.nested_lr or cfg.freeze_stem:
+        self.device = resolve_device(cfg.device)
+        model.to(self.device)
+        self.base_model = model
+        self._is_hues_v2 = hasattr(model, "stem") and hasattr(model, "cortex")
+
+        if cfg.optimizer_type == "adamw":
+            _ensure_dense_embeddings_for_adamw(model)
+
+        if cfg.use_compile and hasattr(torch, "compile"):
+            try:
+                self.model: nn.Module = torch.compile(model)
+            except Exception as exc:
+                print(f"[warn] torch.compile disabled ({type(exc).__name__}: {exc})", flush=True)
+                self.model = model
+        else:
+            self.model = model
+
+        if (cfg.nested_lr or cfg.freeze_stem) and self._is_hues_v2:
             groups = build_nested_param_groups(
-                self.model,
+                self.base_model,
                 base_lr=cfg.lr,
                 freeze_stem=cfg.freeze_stem,
             )
         else:
             groups = [
                 {
-                    "params": [p for p in self.model.parameters() if p.requires_grad],
+                    "params": [p for p in self.base_model.parameters() if p.requires_grad],
                     "lr": cfg.lr,
                 }
             ]
         self.base_group_lrs = [g["lr"] for g in groups]
-        self.optimizer = ApolloOptimizer(groups, lr=cfg.lr, rank=cfg.apollo_rank)
+
+        if cfg.optimizer_type == "adamw":
+            self.optimizer: torch.optim.Optimizer = torch.optim.AdamW(
+                groups, lr=cfg.lr, weight_decay=cfg.weight_decay
+            )
+        else:
+            self.optimizer = ApolloOptimizer(
+                groups,
+                lr=cfg.lr,
+                rank=cfg.apollo_rank,
+                weight_decay=cfg.weight_decay,
+            )
+
+        self.amp_dtype = self._resolve_amp_dtype()
+        self.scaler = (
+            torch.amp.GradScaler("cuda")
+            if (self.device.type == "cuda" and self.amp_dtype == torch.float16)
+            else None
+        )
+
+    def _resolve_amp_dtype(self) -> torch.dtype | None:
+        mode = (self.cfg.amp_mode or "auto").lower()
+        if mode == "none":
+            return None
+        if self.device.type == "cpu":
+            return torch.bfloat16 if (self.cfg.use_bfloat16 or mode == "bf16") else None
+        if self.device.type == "cuda":
+            if mode == "bf16":
+                return torch.bfloat16
+            if mode == "fp16":
+                return torch.float16
+            # auto on CUDA: prefer bf16 on Ampere+, fp16 on Turing/Volta (T4)
+            is_bf16_ok = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+            return torch.bfloat16 if is_bf16_ok else torch.float16
+        return None
 
     def _lr_multiplier(self, step: int) -> float:
         if self.cfg.warmup_steps > 0 and step < self.cfg.warmup_steps:
@@ -139,44 +289,96 @@ class HuesV2Trainer:
         return mult
 
     @staticmethod
+    def _pretensorize(
+        items: list[tuple[list[int] | torch.Tensor, torch.Tensor]],
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        out: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for ids, t in items:
+            ids_t = ids if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
+            out.append((ids_t, t))
+        return out
+
+    @staticmethod
     def _collate_batch(
-        items: list[tuple[list[int], torch.Tensor]],
+        items: list[tuple[list[int] | torch.Tensor, torch.Tensor]],
         pad_id: int,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         max_len = max(len(ids) for ids, _ in items)
         bsz = len(items)
-        seq = torch.full((bsz, max_len), pad_id, dtype=torch.long, device=device)
-        tags = torch.stack([t for _, t in items], dim=0).to(device=device)
-        for i, (ids, _) in enumerate(items):
-            seq[i, : len(ids)] = torch.tensor(ids, dtype=torch.long, device=device)
+        seq = torch.full((bsz, max_len), pad_id, dtype=torch.long)
+        has_seq_tags = any(t.ndim == 2 for _, t in items)
+        num_tags = items[0][1].shape[-1]
+
+        if has_seq_tags:
+            tags = torch.zeros((bsz, max_len - 1, num_tags), dtype=torch.float32)
+            for i, (ids, t) in enumerate(items):
+                ids_t = ids if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
+                n = int(ids_t.numel())
+                seq[i, :n] = ids_t
+                n_x = max(0, min(max_len - 1, n - 1))
+                if n_x > 0:
+                    if t.ndim == 2:
+                        tags[i, :n_x, :] = t[:n_x]
+                    else:
+                        tags[i, :n_x, :] = t.unsqueeze(0)
+        else:
+            tags = torch.stack([t for _, t in items], dim=0)
+            for i, (ids, _) in enumerate(items):
+                ids_t = ids if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
+                seq[i, : int(ids_t.numel())] = ids_t
+
+        if device.type != "cpu":
+            seq = seq.to(device, non_blocking=True)
+            tags = tags.to(device, non_blocking=True)
         return seq[:, :-1], seq[:, 1:], tags
+
+    def _forward_step(
+        self,
+        x: torch.Tensor,
+        y: torch.Tensor,
+        tags: torch.Tensor,
+        compute_mtp: bool,
+        update_moe_bias: bool,
+    ) -> dict:
+        if self._is_hues_v2:
+            return self.model(
+                x,
+                targets=y,
+                tag_targets=tags,
+                pad_id=self.pad_id,
+                stem_loops=self.cfg.stem_loops,
+                update_titans=False,
+                update_moe_bias=update_moe_bias,
+                compute_mtp=compute_mtp,
+            )
+        return self.model(x, targets=y, pad_id=self.pad_id)
 
     @torch.no_grad()
     def evaluate(
         self,
-        val_samples: list[tuple[list[int], torch.Tensor]],
+        val_samples: list[tuple[list[int] | torch.Tensor, torch.Tensor]],
         max_batches: int = 16,
     ) -> tuple[float, float]:
         if not val_samples:
             return 0.0, 1.0
         was_training = self.model.training
         self.model.eval()
-        device = next(self.model.parameters()).device
         losses: list[float] = []
 
         bs = max(1, self.cfg.batch_size)
         for i in range(0, min(len(val_samples), max_batches * bs), bs):
             batch_items = val_samples[i : i + bs]
-            x, y, tags = self._collate_batch(batch_items, self.pad_id, device)
-            out = self.model(
-                x,
-                targets=y,
-                tag_targets=tags,
-                pad_id=self.pad_id,
-                update_titans=False,
-                update_moe_bias=False,
-            )
+            x, y, tags = self._collate_batch(batch_items, self.pad_id, self.device)
+            if self.amp_dtype is not None:
+                with torch.amp.autocast(self.device.type, dtype=self.amp_dtype):
+                    out = self._forward_step(
+                        x, y, tags, compute_mtp=False, update_moe_bias=False
+                    )
+            else:
+                out = self._forward_step(
+                    x, y, tags, compute_mtp=False, update_moe_bias=False
+                )
             losses.append(float(out["cortex_loss"].item()))
 
         if was_training:
@@ -200,15 +402,32 @@ class HuesV2Trainer:
             shuffled = list(samples)
             rng.shuffle(shuffled)
             n_val = max(1, int(len(shuffled) * self.cfg.val_fraction))
-            val_data = shuffled[:n_val]
-            train_data = shuffled[n_val:]
+            val_raw = shuffled[:n_val]
+            train_raw = shuffled[n_val:]
         else:
-            train_data = list(samples)
-            val_data = list(val_samples) if val_samples else []
+            train_raw = list(samples)
+            val_raw = list(val_samples) if val_samples else []
 
-        device = next(self.model.parameters()).device
-        if self.cfg.freeze_stem:
-            for p in self.model.stem.parameters():
+        if self.cfg.pack_sequences and len(train_raw) >= 8:
+            packed = pack_training_samples(
+                train_raw, seq_len=self.cfg.seq_len, seed=self.cfg.seed
+            )
+            # Ensure small packed pools expose every chunk at position 0 with varied neighbors
+            extra_pass = 1
+            while len(packed) < 32 and extra_pass < 6:
+                packed.extend(
+                    pack_training_samples(
+                        train_raw, seq_len=self.cfg.seq_len, seed=self.cfg.seed + extra_pass
+                    )
+                )
+                extra_pass += 1
+            train_raw = packed
+
+        train_data = self._pretensorize(train_raw)
+        val_data = self._pretensorize(val_raw)
+
+        if self.cfg.freeze_stem and self._is_hues_v2:
+            for p in self.base_model.stem.parameters():
                 p.requires_grad_(False)
 
         initial_val_loss, initial_val_ppl = (
@@ -230,9 +449,17 @@ class HuesV2Trainer:
         history: list[dict] = []
         tokens_seen = 0
         t_start = time.perf_counter()
+        mtp_every = max(1, self.cfg.mtp_every)
 
         try:
             for step in range(self.cfg.max_steps):
+                if (
+                    self.cfg.max_seconds > 0
+                    and step > 0
+                    and (time.perf_counter() - t_start) >= self.cfg.max_seconds
+                ):
+                    break
+
                 self._update_lr(step)
                 self.optimizer.zero_grad()
 
@@ -240,47 +467,55 @@ class HuesV2Trainer:
                 step_loss = 0.0
                 step_cortex = 0.0
                 step_entropy = 0.0
+                do_mtp = (step % mtp_every == 0)
 
                 for _ in range(accum):
                     batch_items = [
                         train_data[rng.randrange(len(train_data))]
                         for _ in range(max(1, self.cfg.batch_size))
                     ]
-                    x, y, tags = self._collate_batch(batch_items, self.pad_id, device)
+                    x, y, tags = self._collate_batch(batch_items, self.pad_id, self.device)
                     tokens_seen += int((y != self.pad_id).sum().item())
 
-                    if self.cfg.use_bfloat16 and device.type == "cpu":
-                        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
-                            out = self.model(
+                    if self.amp_dtype is not None:
+                        with torch.amp.autocast(self.device.type, dtype=self.amp_dtype):
+                            out = self._forward_step(
                                 x,
-                                targets=y,
-                                tag_targets=tags,
-                                pad_id=self.pad_id,
-                                update_titans=False,
+                                y,
+                                tags,
+                                compute_mtp=do_mtp,
                                 update_moe_bias=True,
                             )
                             loss = out["loss"] / accum
                     else:
-                        out = self.model(
+                        out = self._forward_step(
                             x,
-                            targets=y,
-                            tag_targets=tags,
-                            pad_id=self.pad_id,
-                            update_titans=False,
+                            y,
+                            tags,
+                            compute_mtp=do_mtp,
                             update_moe_bias=True,
                         )
                         loss = out["loss"] / accum
 
-                    loss.backward()
+                    if self.scaler is not None:
+                        self.scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+
                     step_loss += float(out["loss"].item()) / accum
                     step_cortex += float(out["cortex_loss"].item()) / accum
-                    step_entropy += float(out["router_entropy"]) / accum
+                    step_entropy += float(out.get("router_entropy", 0.0)) / accum
 
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in self.model.parameters() if p.requires_grad],
-                    max_norm=1.0,
-                )
-                self.optimizer.step()
+                trainable = [p for p in self.base_model.parameters() if p.requires_grad]
+                if self.scaler is not None:
+                    self.scaler.unscale_(self.optimizer)
+                    clip_grad_norm_safe(trainable, max_norm=1.0)
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    clip_grad_norm_safe(trainable, max_norm=1.0)
+                    self.optimizer.step()
+
                 self.global_step += 1
 
                 rec = {
@@ -290,9 +525,14 @@ class HuesV2Trainer:
                     "router_entropy": step_entropy,
                 }
 
+                time_limit_hit = (
+                    self.cfg.max_seconds > 0
+                    and (time.perf_counter() - t_start) >= self.cfg.max_seconds
+                )
+                is_last = step == self.cfg.max_steps - 1 or time_limit_hit
                 if (
                     self.cfg.eval_interval > 0
-                    and (self.global_step % self.cfg.eval_interval == 0 or step == self.cfg.max_steps - 1)
+                    and (self.global_step % self.cfg.eval_interval == 0 or is_last)
                     and val_data
                 ):
                     val_loss, val_ppl = self.evaluate(val_data)
@@ -313,13 +553,16 @@ class HuesV2Trainer:
                     and self.cfg.save_interval > 0
                     and self.global_step % self.cfg.save_interval == 0
                 ):
-                    self.model.save_checkpoint(
+                    self.base_model.save_checkpoint(
                         checkpoint_path,
                         extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
                     )
 
+                if time_limit_hit:
+                    break
+
             if checkpoint_path is not None:
-                self.model.save_checkpoint(
+                self.base_model.save_checkpoint(
                     checkpoint_path,
                     extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
                 )
@@ -327,17 +570,18 @@ class HuesV2Trainer:
             elapsed = max(1e-6, time.perf_counter() - t_start)
             return {
                 "steps": self.global_step,
+                "elapsed_sec": elapsed,
                 "tokens_seen": tokens_seen,
                 "tokens_per_sec": tokens_seen / elapsed,
-                "initial_loss": history[0]["loss"],
-                "final_loss": history[-1]["loss"],
+                "initial_loss": history[0]["loss"] if history else 0.0,
+                "final_loss": history[-1]["loss"] if history else 0.0,
                 "initial_val_loss": initial_val_loss,
                 "initial_val_ppl": initial_val_ppl,
-                "final_val_loss": history[-1].get("val_loss"),
-                "final_val_ppl": history[-1].get("val_ppl"),
+                "final_val_loss": history[-1].get("val_loss") if history else None,
+                "final_val_ppl": history[-1].get("val_ppl") if history else None,
                 "history": history,
             }
         finally:
-            if self.cfg.freeze_stem:
-                for p in self.model.stem.parameters():
+            if self.cfg.freeze_stem and self._is_hues_v2:
+                for p in self.base_model.stem.parameters():
                     p.requires_grad_(True)

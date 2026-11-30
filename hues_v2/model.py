@@ -40,20 +40,24 @@ class HuesV2Model(nn.Module):
         titans_states: dict[int, TitansState] | None = None,
         update_titans: bool = False,
         update_moe_bias: bool = True,
+        compute_mtp: bool = True,
     ) -> dict:
         token_embeds = self.embed(input_ids)
-        seq_len = input_ids.shape[1]
+        bsz, seq_len = input_ids.shape
 
         # Future shifted embeddings for Cortex Multi-Token Prediction (MTP)
+        # Reuses token_embeds without an extra embedding table lookup.
         future_embeds: list[torch.Tensor] = []
-        max_mtp = max(0, self.cfg.cortex_mtp_steps - 1)
+        max_mtp = max(0, self.cfg.cortex_mtp_steps - 1) if compute_mtp else 0
         if targets is not None and max_mtp > 0 and seq_len > 1:
+            pad_vec = self.embed.weight[pad_id].view(1, 1, -1)
             for offset in range(1, max_mtp + 1):
                 if seq_len <= offset:
                     break
-                shifted_ids = torch.zeros_like(input_ids)
-                shifted_ids[:, :-offset] = input_ids[:, offset:]
-                future_embeds.append(self.embed(shifted_ids))
+                pad_tail = pad_vec.expand(bsz, offset, -1)
+                future_embeds.append(
+                    torch.cat((token_embeds[:, offset:, :], pad_tail), dim=1)
+                )
 
         key_padding_mask = (input_ids != pad_id) if (input_ids == pad_id).any() else None
 
@@ -74,6 +78,7 @@ class HuesV2Model(nn.Module):
             titans_states=titans_states,
             update_titans=update_titans,
             update_moe_bias=update_moe_bias and self.training,
+            grad_checkpoint=self.cfg.use_grad_checkpoint,
         )
 
         result: dict = {
@@ -120,10 +125,20 @@ class HuesV2Model(nn.Module):
                     else:
                         pred_tag_logits = stem_out.tag_logits[:, -1, :n_anchor]
                     tgt_anchor = tag_targets[:, :n_anchor].to(pred_tag_logits.dtype)
+                    tag_loss = F.binary_cross_entropy_with_logits(pred_tag_logits, tgt_anchor)
                 else:
                     pred_tag_logits = stem_out.tag_logits[..., :n_anchor]
                     tgt_anchor = tag_targets[..., :n_anchor].to(pred_tag_logits.dtype)
-                tag_loss = F.binary_cross_entropy_with_logits(pred_tag_logits, tgt_anchor)
+                    if key_padding_mask is not None:
+                        mask = key_padding_mask.unsqueeze(-1).expand_as(pred_tag_logits)
+                        if bool(mask.any()):
+                            tag_loss = F.binary_cross_entropy_with_logits(
+                                pred_tag_logits[mask], tgt_anchor[mask]
+                            )
+                    else:
+                        tag_loss = F.binary_cross_entropy_with_logits(
+                            pred_tag_logits, tgt_anchor
+                        )
 
             ponder = stem_out.ponder_loss if stem_out.ponder_loss is not None else 0.0
             total_loss = cortex_loss + 0.25 * mtp_loss + 0.20 * tag_loss + 0.01 * ponder

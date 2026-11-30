@@ -23,6 +23,7 @@ class EngramMemory(nn.Module):
         conv_kernel: int = 4,
         norm_eps: float = 1e-6,
         seed_offset: int = 0,
+        sparse: bool = False,
     ) -> None:
         super().__init__()
         if num_slots < 16:
@@ -31,9 +32,10 @@ class EngramMemory(nn.Module):
         self.num_slots = num_slots
         self.d_engram = d_engram
         self.seed_offset = seed_offset
+        self.sparse = sparse
 
-        self.table_2gram = nn.Embedding(num_slots, d_engram)
-        self.table_3gram = nn.Embedding(num_slots, d_engram)
+        self.table_2gram = nn.Embedding(num_slots, d_engram, sparse=sparse)
+        self.table_3gram = nn.Embedding(num_slots, d_engram, sparse=sparse)
         nn.init.normal_(self.table_2gram.weight, std=0.02)
         nn.init.normal_(self.table_3gram.weight, std=0.02)
 
@@ -175,19 +177,23 @@ class EngramMemory(nn.Module):
 
         if self.overflow_2gram is None or self.overflow_3gram is None:
             self.overflow_slots = extra_slots
-            self.overflow_2gram = nn.Embedding(extra_slots, self.d_engram).to(
-                device=device, dtype=dtype
-            )
-            self.overflow_3gram = nn.Embedding(extra_slots, self.d_engram).to(
-                device=device, dtype=dtype
-            )
+            self.overflow_2gram = nn.Embedding(
+                extra_slots, self.d_engram, sparse=self.sparse
+            ).to(device=device, dtype=dtype)
+            self.overflow_3gram = nn.Embedding(
+                extra_slots, self.d_engram, sparse=self.sparse
+            ).to(device=device, dtype=dtype)
             nn.init.normal_(self.overflow_2gram.weight, std=0.005)
             nn.init.normal_(self.overflow_3gram.weight, std=0.005)
         else:
             old_slots = self.overflow_slots
             new_slots = old_slots + extra_slots
-            new_o2 = nn.Embedding(new_slots, self.d_engram).to(device=device, dtype=dtype)
-            new_o3 = nn.Embedding(new_slots, self.d_engram).to(device=device, dtype=dtype)
+            new_o2 = nn.Embedding(new_slots, self.d_engram, sparse=self.sparse).to(
+                device=device, dtype=dtype
+            )
+            new_o3 = nn.Embedding(new_slots, self.d_engram, sparse=self.sparse).to(
+                device=device, dtype=dtype
+            )
             nn.init.normal_(new_o2.weight, std=0.005)
             nn.init.normal_(new_o3.weight, std=0.005)
             new_o2.weight[:old_slots].copy_(self.overflow_2gram.weight)

@@ -5,14 +5,34 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+
+
+def _detect_sdpa_enable_gqa() -> bool:
+    try:
+        q = torch.empty(1, 2, 1, 2)
+        k = torch.empty(1, 1, 1, 2)
+        v = torch.empty(1, 1, 1, 2)
+        F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+        return True
+    except (TypeError, RuntimeError):
+        return False
+
+
+_SDPA_HAS_ENABLE_GQA = _detect_sdpa_enable_gqa()
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
+        self.dim = dim
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _HAS_F_RMS_NORM:
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, (self.dim,), w, self.eps)
         x_f = x.float()
         normed = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (normed * self.weight.float()).to(x.dtype)
@@ -157,31 +177,54 @@ class GroupedQueryAttention(nn.Module):
 
         new_cache = (k, v) if use_cache else None
 
-        if self.n_rep > 1:
-            k_full = k.repeat_interleave(self.n_rep, dim=1)
-            v_full = v.repeat_interleave(self.n_rep, dim=1)
+        t_total = k.shape[2]
+        use_gqa_arg = self.n_rep > 1 and _SDPA_HAS_ENABLE_GQA
+        if self.n_rep > 1 and not _SDPA_HAS_ENABLE_GQA:
+            k_attn = k.repeat_interleave(self.n_rep, dim=1)
+            v_attn = v.repeat_interleave(self.n_rep, dim=1)
         else:
-            k_full = k
-            v_full = v
+            k_attn = k
+            v_attn = v
 
-        t_total = k_full.shape[2]
-        scores = torch.matmul(q, k_full.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if key_padding_mask is None and (t_new == 1 or past_kv is None):
+            if use_gqa_arg:
+                out = F.scaled_dot_product_attention(
+                    q, k_attn, v_attn, is_causal=(t_new > 1), enable_gqa=True
+                )
+            else:
+                out = F.scaled_dot_product_attention(
+                    q, k_attn, v_attn, is_causal=(t_new > 1)
+                )
+        else:
+            attn_mask: torch.Tensor | None = None
+            if t_new > 1:
+                q_pos = torch.arange(
+                    seq_offset, seq_offset + t_new, device=x.device
+                ).unsqueeze(1)
+                k_pos = torch.arange(0, t_total, device=x.device).unsqueeze(0)
+                attn_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+            if key_padding_mask is not None:
+                # key_padding_mask: [B, t_total] where True = valid token, False = pad
+                km = key_padding_mask[:, None, None, :].bool()
+                if attn_mask is not None:
+                    attn_mask = attn_mask & km
+                else:
+                    attn_mask = km.expand(bsz, 1, t_new, t_total)
+                has_any = attn_mask.any(dim=-1, keepdim=True)
+                if not bool(has_any.all()):
+                    attn_mask = torch.where(
+                        has_any, attn_mask, torch.ones_like(attn_mask)
+                    )
 
-        if t_new > 1:
-            q_pos = torch.arange(
-                seq_offset, seq_offset + t_new, device=x.device
-            ).unsqueeze(1)
-            k_pos = torch.arange(0, t_total, device=x.device).unsqueeze(0)
-            causal_mask = k_pos > q_pos
-            scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), float("-inf"))
+            if use_gqa_arg:
+                out = F.scaled_dot_product_attention(
+                    q, k_attn, v_attn, attn_mask=attn_mask, enable_gqa=True
+                )
+            else:
+                out = F.scaled_dot_product_attention(
+                    q, k_attn, v_attn, attn_mask=attn_mask
+                )
 
-        if key_padding_mask is not None:
-            # key_padding_mask: [B, t_total] where True = valid token, False = pad
-            pad_mask = ~key_padding_mask[:, None, None, :]
-            scores = scores.masked_fill(pad_mask, float("-inf"))
-
-        attn = F.softmax(scores.float(), dim=-1).to(q.dtype)
-        out = torch.matmul(attn, v_full)
         out = out.transpose(1, 2).contiguous().view(bsz, t_new, self.dim)
         return self.o_proj(out), new_cache
 

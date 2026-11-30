@@ -573,6 +573,219 @@ class HuesV2ModelTests(unittest.TestCase):
             finally:
                 session.close()
 
+    def test_baseline_gpt_matches_active_budget_and_kv_cache_parity(self):
+        from hues_v2 import (
+            BaselineConfig,
+            BaselineGPT,
+            HuesV2Config,
+            HuesV2Model,
+            load_any_checkpoint,
+        )
+
+        h_small = HuesV2Config.small_30m()
+        with torch.device("meta"):
+            h_meta = HuesV2Model(h_small)
+        h_active = h_meta.parameter_report()["active_stem_plus_cortex"]
+        b_small_cfg = BaselineConfig.from_hues_config(h_small, match="active")
+        with torch.device("meta"):
+            b_meta = BaselineGPT(b_small_cfg)
+        b_tot = b_meta.parameter_report()["total"]
+        self.assertLess(abs(b_tot - h_active) / h_active, 0.25)
+
+        torch.manual_seed(13)
+        h_tiny = HuesV2Config.tiny_debug()
+        b_tiny_cfg = BaselineConfig.from_hues_config(h_tiny, match="active")
+        b_model = BaselineGPT(b_tiny_cfg)
+        b_model.eval()
+        prompt = torch.randint(8, b_tiny_cfg.vocab_size, (1, 6))
+        naive_seq = prompt.clone()
+        with torch.no_grad():
+            for _ in range(8):
+                lg = b_model(naive_seq)["logits"][:, -1, :]
+                nxt = int(torch.argmax(lg, dim=-1).item())
+                naive_seq = torch.cat((naive_seq, torch.tensor([[nxt]])), dim=1)
+        kv_seq, _ = b_model.generate(prompt, max_new_tokens=8, temperature=0.0, eos_id=None)
+        self.assertEqual(naive_seq.tolist(), kv_seq.tolist())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "base.pt"
+            b_model.save_checkpoint(ckpt, extra_meta={"tag": "base"})
+            loaded, meta = load_any_checkpoint(ckpt)
+            self.assertIsInstance(loaded, BaselineGPT)
+            self.assertEqual(meta["tag"], "base")
+
+    def test_balanced_dataset_builder_zero_leakage_packing_and_grad_checkpoint(self):
+        from hues_v2 import (
+            ByteBPETokenizer,
+            HuesV2Config,
+            HuesV2Model,
+            HuesV2Trainer,
+            TrainConfig,
+            build_balanced_dataset,
+            load_training_samples,
+            pack_training_samples,
+        )
+        from hues_v2.benchmark import RU_GRAMMAR_PAIRS, RU_HELDOUT_TEXTS, RUST_SYNTAX_PAIRS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            leaky_ru = tmp_p / "leaky_ru.txt"
+            leaky_ru.write_text(
+                "\n\n".join(
+                    [
+                        RU_HELDOUT_TEXTS[0],
+                        RU_GRAMMAR_PAIRS[0][1],
+                        "Чистая заметка про алгоритмы поиска и работу кэша процессора в системе.",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            skewed_rust = tmp_p / "many_rust.jsonl"
+            lines = [
+                '{"text": "pub fn sample_item_%d(x: u32) -> u32 { x.wrapping_add(%d) }", "kind": "rust"}'
+                % (i, i)
+                for i in range(40)
+            ]
+            lines.append(
+                '{"text": ' + __import__("json").dumps(RUST_SYNTAX_PAIRS[0][1]) + ', "kind": "rust"}'
+            )
+            skewed_rust.write_text("\n".join(lines), encoding="utf-8")
+
+            ds_out = tmp_p / "balanced.jsonl"
+            stats = build_balanced_dataset(
+                ds_out,
+                ru_paths=[leaky_ru],
+                rust_paths=[skewed_rust],
+                with_builtin=True,
+                ru_ratio=0.5,
+                max_total_chunks=200,
+            )
+            self.assertGreaterEqual(stats["dropped_benchmark_leaks"], 2)
+            ds_text_all = ds_out.read_text(encoding="utf-8")
+            self.assertNotIn(RU_HELDOUT_TEXTS[0], ds_text_all)
+            self.assertNotIn(RU_GRAMMAR_PAIRS[0][1], ds_text_all)
+            self.assertNotIn(RUST_SYNTAX_PAIRS[0][1], ds_text_all)
+            self.assertGreater(stats["ru_chars_pct"], 40.0)
+            self.assertLess(stats["ru_chars_pct"], 60.0)
+
+            cfg = HuesV2Config.tiny_debug()
+            cfg.use_grad_checkpoint = True
+            tok = ByteBPETokenizer()
+            texts = [
+                __import__("json").loads(ln)["text"]
+                for ln in ds_out.read_text(encoding="utf-8").splitlines()
+            ]
+            tok.train(texts[:80], vocab_size=cfg.vocab_size, min_frequency=1)
+
+            samples = load_training_samples(
+                ds_out, tok, num_tags=cfg.num_tags, seq_len=64, use_cache=True
+            )
+            packed = pack_training_samples(samples, seq_len=64, seed=7)
+            self.assertLessEqual(len(packed), len(samples))
+            self.assertTrue(any(t.ndim == 2 for _, t in packed))
+
+            model = HuesV2Model(cfg)
+            tcfg = TrainConfig(
+                max_steps=6,
+                batch_size=2,
+                seq_len=64,
+                lr=2e-3,
+                warmup_steps=1,
+                apollo_rank=8,
+                pack_sequences=True,
+                mtp_every=2,
+                stem_loops=2,
+                eval_interval=6,
+                save_interval=0,
+            )
+            trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
+            summary = trainer.train(samples)
+            self.assertEqual(summary["steps"], 6)
+
+    def test_legacy_checkpoint_compat_and_bench_arena_cli(self):
+        import json
+        from hues_v2 import HuesV2Config, HuesV2Model
+        from hues_v2.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            # Simulate legacy checkpoint config without engram_sparse / use_grad_checkpoint keys
+            cfg = HuesV2Config.tiny_debug()
+            model = HuesV2Model(cfg)
+            ckpt_p = tmp_p / "legacy.pt"
+            legacy_cfg = cfg.to_dict()
+            legacy_cfg.pop("engram_sparse", None)
+            legacy_cfg.pop("use_grad_checkpoint", None)
+            torch.save(
+                {
+                    "format_version": 2,
+                    "config": legacy_cfg,
+                    "experts_per_layer": [len(l.moe.experts) for l in model.cortex.layers],
+                    "engram_overflow": {},
+                    "model_state": model.state_dict(),
+                    "extra_meta": {"legacy": True},
+                },
+                ckpt_p,
+            )
+            reloaded, meta = HuesV2Model.load_checkpoint(ckpt_p)
+            self.assertTrue(meta["legacy"])
+            self.assertTrue(reloaded.cfg.engram_sparse)
+
+            ds_p = tmp_p / "ds.jsonl"
+            tok_p = tmp_p / "tok.json"
+            arena_dir = tmp_p / "arena_out"
+            json_rep = tmp_p / "report.json"
+
+            cli_main(["prepare-dataset", "--out", str(ds_p), "--ru-ratio", "0.5"])
+            self.assertTrue(ds_p.exists())
+            cli_main(
+                [
+                    "arena",
+                    str(ds_p),
+                    "--preset",
+                    "tiny",
+                    "--tok",
+                    str(tok_p),
+                    "--steps",
+                    "4",
+                    "--batch-size",
+                    "2",
+                    "--seq-len",
+                    "48",
+                    "--fast",
+                    "--out-dir",
+                    str(arena_dir),
+                    "--json-out",
+                    str(json_rep),
+                ]
+            )
+            self.assertTrue((arena_dir / "arena_hues_v2.pt").exists())
+            self.assertTrue((arena_dir / "arena_baseline.pt").exists())
+            self.assertTrue(json_rep.exists())
+            report = json.loads(json_rep.read_text(encoding="utf-8"))
+            self.assertEqual(len(report), 2)
+            for item in report:
+                self.assertIn("ru_grammar", item)
+                self.assertIn("rust_coding", item)
+                self.assertGreater(item["ru_grammar"]["heldout"]["ppl"], 1.0)
+                self.assertGreater(item["rust_coding"]["heldout"]["ppl"], 1.0)
+
+            bench_rep = tmp_p / "bench_only.json"
+            cli_main(
+                [
+                    "bench",
+                    "--ckpt",
+                    str(arena_dir / "arena_hues_v2.pt"),
+                    "--baseline",
+                    str(arena_dir / "arena_baseline.pt"),
+                    "--tok",
+                    str(tok_p),
+                    "--json-out",
+                    str(bench_rep),
+                ]
+            )
+            self.assertTrue(bench_rep.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

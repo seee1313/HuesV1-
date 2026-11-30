@@ -12,7 +12,7 @@ import zlib
 import torch
 import torch.nn.functional as F
 
-from .apollo import ApolloOptimizer
+from .apollo import ApolloOptimizer, clip_grad_norm_safe
 from .model import HuesV2Model
 from .titans import TitansState
 
@@ -476,7 +476,7 @@ class SleepConsolidator:
                     if out["titans_states"] is not None:
                         self.titans_states = out["titans_states"]
                     out["loss"].backward()
-                    torch.nn.utils.clip_grad_norm_(
+                    clip_grad_norm_safe(
                         [p for p in self.model.parameters() if p.requires_grad],
                         max_norm=1.0,
                     )
