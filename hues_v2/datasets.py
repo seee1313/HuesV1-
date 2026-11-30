@@ -529,20 +529,20 @@ def fetch_wikipedia_ru(
 ) -> list[CorpusChunk]:
     """
     Fetch clean Russian encyclopedia paragraphs from Russian Wikipedia Action API.
-    Requires internet access on the host machine; returns collected chunks cleanly.
+    Uses exintro=1&exlimit=20 so all 20 random articles in a batch return extracts.
     """
     chunks: list[CorpusChunk] = []
     headers = {"User-Agent": "HuesV2DatasetBuilder/1.0 (+https://github.com/seee1313/HuesV1-)"}
-    batches = max(1, (target_chunks + 15) // 16)
+    max_requests = max(20, (target_chunks + 3) // 4)
     seen_titles: set[str] = set()
 
-    for _ in range(batches * 2):
+    for _ in range(max_requests):
         if len(chunks) >= target_chunks:
             break
         url = (
             "https://ru.wikipedia.org/w/api.php?"
             "action=query&generator=random&grnnamespace=0&grnlimit=20"
-            "&prop=extracts&explaintext=1&exsectionformat=plain&format=json"
+            "&prop=extracts&exintro=1&exlimit=20&explaintext=1&format=json"
         )
         req = urllib.request.Request(url, headers=headers)
         try:
@@ -555,14 +555,14 @@ def fetch_wikipedia_ru(
         for page in pages.values():
             title = str(page.get("title", "")).strip()
             extract = clean_ru_text(str(page.get("extract", "")))
-            if not title or title in seen_titles or len(extract) < 220:
+            if not title or title in seen_titles or len(extract) < 160:
                 continue
             if _cyrillic_fraction(extract) < 0.65:
                 continue
             seen_titles.add(title)
             for start in range(0, len(extract), max_chars):
                 part = extract[start : start + max_chars].strip()
-                if len(part) >= 180 and _cyrillic_fraction(part) >= 0.60:
+                if len(part) >= 140 and _cyrillic_fraction(part) >= 0.60:
                     chunks.append(
                         CorpusChunk(
                             rel_path=f"wiki/ru/{title}.txt",
@@ -570,6 +570,8 @@ def fetch_wikipedia_ru(
                             text=part,
                         )
                     )
+                    if len(chunks) % 200 == 0:
+                        print(f"  [wiki-ru] fetched {len(chunks)}/{target_chunks} chunks...", flush=True)
                     if len(chunks) >= target_chunks:
                         return chunks
     return chunks

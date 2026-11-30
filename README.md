@@ -68,9 +68,9 @@ python -m hues_v2 budget --preset 500m
 python -m hues_v2 smoke
 
 # 1. Сборка сбалансированного RU + Rust датасета (с защитой от утечек бенчмарков)
-python -m hues_v2 prepare-dataset --out balanced_dataset.jsonl --ru-ratio 0.55 --download-ru 80 --download-rust seee1313/HuesOS rust-lang/rustlings
+python -m hues_v2 prepare-dataset --out balanced_dataset.jsonl --ru-ratio 0.55 --download-ru 1500 --download-rust seee1313/HuesOS rust-lang/rustlings
 # Либо из локальных файлов + чекаута HuesOS:
-python -m hues_v2 prepare-dataset --out balanced_dataset.jsonl --huesos /path/to/HuesOS --ru ru_texts.txt ru_chat.jsonl --ru-ratio 0.5
+python -m hues_v2 prepare-dataset --out balanced_dataset.jsonl --huesos /path/to/HuesOS --download-ru 1500 --ru-ratio 0.55
 
 # 2. Обучение Byte-BPE токенизатора и быстрая тренировка (--fast = --pack --cache-tok --mtp-every 3 --stem-loops 2)
 python -m hues_v2 train-tok balanced_dataset.jsonl --out hues_v2_tokenizer.json --vocab-size 8192
