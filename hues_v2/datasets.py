@@ -522,6 +522,146 @@ def clean_ru_text(raw: str) -> str:
     return "\n".join(lines).strip()
 
 
+def dedup_repeated_lines(text: str, max_line_repeats: int = 1, min_line_len: int = 20) -> str:
+    """
+    Collapse repeated long lines (e.g. song choruses or noisy log loops) inside a single
+    document so small models do not learn degenerate chorus loops.
+    """
+    counts: dict[str, int] = {}
+    kept: list[str] = []
+    for ln in text.splitlines():
+        norm = " ".join(ln.split()).lower()
+        if len(norm) >= min_line_len:
+            cnt = counts.get(norm, 0) + 1
+            counts[norm] = cnt
+            if cnt > max_line_repeats:
+                continue
+        kept.append(ln)
+    return "\n".join(kept).strip()
+
+
+def _format_hf_chat_row(row: dict) -> str:
+    """Extract <user>/<assistant> dialogue text from common HuggingFace chat/instruct schemas."""
+    turns = row.get("messages") or row.get("conversations")
+    if isinstance(turns, list) and turns:
+        parts: list[str] = []
+        for turn in turns:
+            if not isinstance(turn, dict):
+                continue
+            role_raw = str(turn.get("role") or turn.get("from") or "").strip().lower()
+            content = str(turn.get("content") or turn.get("value") or turn.get("text") or "").strip()
+            if not content:
+                continue
+            if role_raw in ("system", "sys"):
+                parts.append(f"<system> {content}")
+            elif role_raw in ("user", "human", "prompter"):
+                parts.append(f"<user> {content}")
+            elif role_raw in ("assistant", "gpt", "bot", "model"):
+                parts.append(f"<assistant> {content}")
+        if parts and "<assistant>" in " ".join(parts):
+            return " ".join(parts)
+
+    instr = str(row.get("instruction") or row.get("prompt") or row.get("question") or row.get("user") or "").strip()
+    inp = str(row.get("input") or "").strip()
+    out = str(row.get("output") or row.get("response") or row.get("answer") or row.get("assistant") or "").strip()
+    if instr and out:
+        q = f"{instr}\n{inp}".strip() if inp else instr
+        return f"<user> {q} <assistant> {out}"
+
+    txt = str(row.get("text") or "").strip()
+    return txt
+
+
+def fetch_hf_corpus(
+    repo_spec: str,
+    kind: str = "ru",
+    target_chunks: int = 10000,
+    max_chars: int = 1600,
+    split: str = "train",
+) -> list[CorpusChunk]:
+    """
+    Stream open corpora from HuggingFace `datasets` (installed out-of-the-box in Google Colab).
+    Supports 'owner/dataset' or 'owner/dataset:config_name' and kinds: 'ru', 'chat', 'rust'.
+    """
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise RuntimeError(
+            "HuggingFace `datasets` package is required for --download-hf-* "
+            "(preinstalled in Google Colab, or install via `pip install datasets`)."
+        ) from exc
+
+    if ":" in repo_spec:
+        repo_id, cfg_name = repo_spec.split(":", 1)
+    else:
+        repo_id, cfg_name = repo_spec, None
+
+    ds_kwargs = {"split": split, "streaming": True}
+    ds = load_dataset(repo_id, cfg_name, **ds_kwargs) if cfg_name else load_dataset(repo_id, **ds_kwargs)
+
+    chunks: list[CorpusChunk] = []
+    for idx, row in enumerate(ds):
+        if len(chunks) >= target_chunks:
+            break
+        if not isinstance(row, dict):
+            continue
+
+        if kind == "chat":
+            txt = _format_hf_chat_row(row)
+            if len(txt) < 24 or "<assistant>" not in txt:
+                continue
+            if _cyrillic_fraction(txt) < 0.35 and "```rust" not in txt:
+                continue
+            if len(txt) <= max_chars:
+                chunks.append(CorpusChunk(rel_path=f"hf/{repo_id}/{idx}", kind="qa", text=txt))
+            else:
+                # Trim cleanly without exceeding max_chars by too much
+                chunks.append(CorpusChunk(rel_path=f"hf/{repo_id}/{idx}", kind="qa", text=txt[:max_chars].strip()))
+        elif kind == "rust":
+            raw_code = str(row.get("content") or row.get("code") or row.get("text") or "")
+            if not raw_code.strip() or is_hex_table_noisy(raw_code):
+                continue
+            rel = str(row.get("path") or row.get("rel_path") or f"hf/{repo_id}/item_{idx}.rs")
+            if not rel.endswith(".rs"):
+                rel = f"{rel}.rs"
+            chunks.extend(chunk_rust(rel, raw_code, max_chars=max_chars))
+        else:
+            raw_txt = clean_ru_text(str(row.get("text") or row.get("content") or row.get("article") or ""))
+            if len(raw_txt) < 160 or _cyrillic_fraction(raw_txt) < 0.60:
+                continue
+            buf = ""
+            for para in re.split(r"\n\s*\n", raw_txt):
+                p = para.strip()
+                if not p:
+                    continue
+                if len(p) > max_chars:
+                    if buf:
+                        if _cyrillic_fraction(buf) >= 0.60:
+                            chunks.append(CorpusChunk(rel_path=f"hf/{repo_id}/{idx}.txt", kind="ru", text=buf))
+                        buf = ""
+                    for s in range(0, len(p), max_chars):
+                        part = p[s : s + max_chars].strip()
+                        if len(part) >= 140 and _cyrillic_fraction(part) >= 0.60:
+                            chunks.append(CorpusChunk(rel_path=f"hf/{repo_id}/{idx}.txt", kind="ru", text=part))
+                            if len(chunks) >= target_chunks:
+                                break
+                elif len(buf) + len(p) + 2 <= max_chars:
+                    buf = f"{buf}\n\n{p}" if buf else p
+                else:
+                    if len(buf) >= 140 and _cyrillic_fraction(buf) >= 0.60:
+                        chunks.append(CorpusChunk(rel_path=f"hf/{repo_id}/{idx}.txt", kind="ru", text=buf))
+                    buf = p
+                if len(chunks) >= target_chunks:
+                    break
+            if buf and len(buf) >= 140 and len(chunks) < target_chunks and _cyrillic_fraction(buf) >= 0.60:
+                chunks.append(CorpusChunk(rel_path=f"hf/{repo_id}/{idx}.txt", kind="ru", text=buf))
+
+        if len(chunks) % 1000 == 0 and len(chunks) > 0:
+            print(f"  [hf-{kind}] streamed {len(chunks):,}/{target_chunks:,} chunks from {repo_spec}...", flush=True)
+
+    return chunks[:target_chunks]
+
+
 def fetch_wikipedia_ru(
     target_chunks: int = 200,
     max_chars: int = 1200,
@@ -626,6 +766,7 @@ def _load_local_corpus_file(
     path: Path,
     default_kind: str,
     max_chars: int = 1400,
+    dedup_lines: bool = True,
 ) -> list[CorpusChunk]:
     chunks: list[CorpusChunk] = []
     if path.is_dir():
@@ -635,7 +776,11 @@ def _load_local_corpus_file(
             if any(seg in {".git", "target", "node_modules", "__pycache__"} for seg in fp.parts):
                 continue
             if fp.suffix in {".rs", ".md", ".txt", ".jsonl"}:
-                chunks.extend(_load_local_corpus_file(fp, default_kind=default_kind, max_chars=max_chars))
+                chunks.extend(
+                    _load_local_corpus_file(
+                        fp, default_kind=default_kind, max_chars=max_chars, dedup_lines=dedup_lines
+                    )
+                )
         return chunks
 
     if path.suffix == ".jsonl":
@@ -666,6 +811,9 @@ def _load_local_corpus_file(
         return chunk_rust(path.as_posix(), content, max_chars=max_chars)
     if path.suffix == ".md":
         return chunk_markdown(path.as_posix(), content, max_chars=max_chars)
+
+    if dedup_lines:
+        content = dedup_repeated_lines(content, max_line_repeats=1)
 
     # Plain text: split by paragraphs up to max_chars
     buf = ""
@@ -699,6 +847,14 @@ def build_balanced_dataset(
     with_builtin: bool = True,
     download_ru: int = 0,
     download_rust_repos: list[str] | None = None,
+    hf_ru_repo: str | None = None,
+    hf_ru_count: int = 0,
+    hf_chat_repo: str | None = None,
+    hf_chat_count: int = 0,
+    hf_rust_repo: str | None = None,
+    hf_rust_count: int = 0,
+    rust_repo_max_chunks: int = 2000,
+    dedup_lines: bool = True,
     ru_ratio: float = 0.50,
     max_total_chunks: int = 8000,
     max_upsample: int = 8,
@@ -722,14 +878,14 @@ def build_balanced_dataset(
             )
 
     for rp in ru_paths or []:
-        for ch in _load_local_corpus_file(Path(rp), default_kind="ru"):
+        for ch in _load_local_corpus_file(Path(rp), default_kind="ru", dedup_lines=dedup_lines):
             if _is_russian_dominant(ch.text, ch.rel_path, ch.kind):
                 ru_pool.append(ch)
             else:
                 rust_pool.append(ch)
 
     for cp in rust_paths or []:
-        for ch in _load_local_corpus_file(Path(cp), default_kind="rust"):
+        for ch in _load_local_corpus_file(Path(cp), default_kind="rust", dedup_lines=dedup_lines):
             if _is_russian_dominant(ch.text, ch.rel_path, ch.kind):
                 ru_pool.append(ch)
             else:
@@ -750,9 +906,31 @@ def build_balanced_dataset(
         except Exception as exc:
             print(f"[warn] Failed downloading Russian Wikipedia: {exc}", flush=True)
 
+    if hf_ru_count > 0 and hf_ru_repo:
+        try:
+            ru_pool.extend(fetch_hf_corpus(hf_ru_repo, kind="ru", target_chunks=hf_ru_count))
+        except Exception as exc:
+            print(f"[warn] Failed streaming HF RU corpus ({hf_ru_repo}): {exc}", flush=True)
+
+    if hf_chat_count > 0 and hf_chat_repo:
+        try:
+            for ch in fetch_hf_corpus(hf_chat_repo, kind="chat", target_chunks=hf_chat_count):
+                if _is_russian_dominant(ch.text, ch.rel_path, ch.kind):
+                    ru_pool.append(ch)
+                else:
+                    rust_pool.append(ch)
+        except Exception as exc:
+            print(f"[warn] Failed streaming HF Chat corpus ({hf_chat_repo}): {exc}", flush=True)
+
+    if hf_rust_count > 0 and hf_rust_repo:
+        try:
+            rust_pool.extend(fetch_hf_corpus(hf_rust_repo, kind="rust", target_chunks=hf_rust_count))
+        except Exception as exc:
+            print(f"[warn] Failed streaming HF Rust corpus ({hf_rust_repo}): {exc}", flush=True)
+
     for repo in download_rust_repos or []:
         try:
-            rust_pool.extend(fetch_rust_github_repo(repo_slug=repo))
+            rust_pool.extend(fetch_rust_github_repo(repo_slug=repo, max_chunks=rust_repo_max_chunks))
         except Exception as exc:
             print(f"[warn] Failed downloading Rust repo {repo}: {exc}", flush=True)
 

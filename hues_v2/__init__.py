@@ -17,6 +17,8 @@ from .datasets import (
     BUILTIN_RU_DOCS,
     BUILTIN_RUST_DOCS,
     build_balanced_dataset,
+    dedup_repeated_lines,
+    fetch_hf_corpus,
     fetch_rust_github_repo,
     fetch_wikipedia_ru,
 )
@@ -65,7 +67,9 @@ __all__ = [
     "build_huesos_qa_chunks",
     "clip_grad_norm_safe",
     "collect_huesos_corpus",
+    "dedup_repeated_lines",
     "evaluate_model_benchmarks",
+    "fetch_hf_corpus",
     "fetch_rust_github_repo",
     "fetch_wikipedia_ru",
     "format_benchmark_comparison",

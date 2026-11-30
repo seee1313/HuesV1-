@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import time
@@ -43,6 +44,7 @@ class TrainConfig:
     save_interval: int = 50
     log_interval: int = 5
     val_fraction: float = 0.1
+    save_optimizer: bool = False
     seed: int = 42
 
 
@@ -79,31 +81,38 @@ def pack_training_samples(
         return t.unsqueeze(0).expand(ids_len, -1)
 
     if len(samples) >= 16:
-        stream_ids: list[int] = []
-        stream_tags: list[torch.Tensor] = []
+        packed_stream: list[tuple[list[int], torch.Tensor]] = []
+        buf_ids: list[int] = []
+        buf_tags: list[torch.Tensor] = []
+        buf_len = 0
+        # Keep memory compact (bool for binary tags -> 4x smaller than float32 on 50M+ tok corpora)
+        first_t = samples[order[0]][1]
+        use_bool_tags = bool(((first_t == 0) | (first_t == 1)).all())
+
         for idx in order:
             ids, t_vec = samples[idx]
             if len(ids) < 3:
                 continue
             if len(ids) > seq_len:
                 ids = ids[:seq_len]
-            stream_ids.extend(ids)
-            stream_tags.append(_expand_tags(len(ids), t_vec))
+            t_exp = _expand_tags(len(ids), t_vec)
+            if use_bool_tags:
+                t_exp = t_exp.bool()
+            buf_ids.extend(ids)
+            buf_tags.append(t_exp)
+            buf_len += len(ids)
 
-        if not stream_ids:
-            return list(samples)
+            while buf_len >= seq_len:
+                cat_tags = buf_tags[0] if len(buf_tags) == 1 else torch.cat(buf_tags, dim=0)
+                packed_stream.append((buf_ids[:seq_len], cat_tags[:seq_len].clone()))
+                buf_ids = buf_ids[seq_len:]
+                rem_tags = cat_tags[seq_len:]
+                buf_len = len(buf_ids)
+                buf_tags = [rem_tags] if rem_tags.shape[0] > 0 else []
 
-        all_tags = torch.cat(stream_tags, dim=0)
-        packed_stream: list[tuple[list[int], torch.Tensor]] = []
-        n_full = len(stream_ids) // seq_len
-        for i in range(n_full):
-            s = i * seq_len
-            e = s + seq_len
-            packed_stream.append((stream_ids[s:e], all_tags[s:e].clone()))
-
-        rem = len(stream_ids) - n_full * seq_len
-        if not packed_stream and rem >= 3:
-            packed_stream.append((stream_ids, all_tags))
+        if not packed_stream and buf_len >= 3:
+            cat_tags = buf_tags[0] if len(buf_tags) == 1 else torch.cat(buf_tags, dim=0)
+            packed_stream.append((buf_ids, cat_tags))
         return packed_stream if packed_stream else list(samples)
 
     packed: list[tuple[list[int], torch.Tensor]] = []
@@ -169,7 +178,9 @@ def load_training_samples(
 
     samples: list[tuple[list[int], torch.Tensor]] = []
     with p.open("r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
+        for line_idx, line in enumerate(f, start=1):
+            if line_idx % 25000 == 0:
+                print(f"  [tok] processed {line_idx:,} lines -> {len(samples):,} chunks...", flush=True)
             raw = line.strip()
             if not raw:
                 continue
@@ -318,13 +329,58 @@ class HuesV2Trainer:
             grp["lr"] = base_lr * mult
         return mult
 
+    def save_optimizer_state(self, path: str | Path) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict = {
+            "optimizer_type": self.cfg.optimizer_type,
+            "train_step": self.global_step,
+            "optimizer_state": self.optimizer.state_dict(),
+        }
+        if self.scaler is not None:
+            payload["scaler_state"] = self.scaler.state_dict()
+        tmp_path = p.with_suffix(p.suffix + ".tmp")
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, p)
+
+    def load_optimizer_state(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.exists():
+            return False
+        payload = torch.load(p, map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or "optimizer_state" not in payload:
+            return False
+        if payload.get("optimizer_type") and payload["optimizer_type"] != self.cfg.optimizer_type:
+            return False
+        try:
+            self.optimizer.load_state_dict(payload["optimizer_state"])
+        except (ValueError, RuntimeError):
+            return False
+
+        # Ensure loaded optimizer state tensors match each parameter's current device
+        for grp in self.optimizer.param_groups:
+            for param in grp["params"]:
+                st = self.optimizer.state.get(param)
+                if not st:
+                    continue
+                for k, v in list(st.items()):
+                    if isinstance(v, torch.Tensor) and v.device != param.device:
+                        st[k] = v.to(param.device)
+
+        if self.scaler is not None and "scaler_state" in payload:
+            try:
+                self.scaler.load_state_dict(payload["scaler_state"])
+            except Exception:
+                pass
+        return True
+
     @staticmethod
     def _pretensorize(
         items: list[tuple[list[int] | torch.Tensor, torch.Tensor]],
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         out: list[tuple[torch.Tensor, torch.Tensor]] = []
         for ids, t in items:
-            ids_t = ids if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
+            ids_t = ids.to(torch.int32) if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.int32)
             out.append((ids_t, t))
         return out
 
@@ -343,19 +399,20 @@ class HuesV2Trainer:
         if has_seq_tags:
             tags = torch.zeros((bsz, max_len - 1, num_tags), dtype=torch.float32)
             for i, (ids, t) in enumerate(items):
-                ids_t = ids if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
+                ids_t = ids.long() if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
                 n = int(ids_t.numel())
                 seq[i, :n] = ids_t
                 n_x = max(0, min(max_len - 1, n - 1))
                 if n_x > 0:
-                    if t.ndim == 2:
-                        tags[i, :n_x, :] = t[:n_x]
+                    t_f = t.float() if t.dtype != torch.float32 else t
+                    if t_f.ndim == 2:
+                        tags[i, :n_x, :] = t_f[:n_x]
                     else:
-                        tags[i, :n_x, :] = t.unsqueeze(0)
+                        tags[i, :n_x, :] = t_f.unsqueeze(0)
         else:
-            tags = torch.stack([t for _, t in items], dim=0)
+            tags = torch.stack([t.float() if t.dtype != torch.float32 else t for _, t in items], dim=0)
             for i, (ids, _) in enumerate(items):
-                ids_t = ids if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
+                ids_t = ids.long() if isinstance(ids, torch.Tensor) else torch.tensor(ids, dtype=torch.long)
                 seq[i, : int(ids_t.numel())] = ids_t
 
         if device.type != "cpu":
@@ -455,6 +512,7 @@ class HuesV2Trainer:
 
         train_data = self._pretensorize(train_raw)
         val_data = self._pretensorize(val_raw)
+        del train_raw, val_raw
 
         if self.cfg.freeze_stem and self._is_hues_v2:
             for p in self.base_model.stem.parameters():
@@ -587,6 +645,8 @@ class HuesV2Trainer:
                         checkpoint_path,
                         extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
                     )
+                    if self.cfg.save_optimizer:
+                        self.save_optimizer_state(f"{checkpoint_path}.opt.pt")
 
                 if time_limit_hit:
                     break
@@ -596,7 +656,11 @@ class HuesV2Trainer:
                     checkpoint_path,
                     extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
                 )
+                if self.cfg.save_optimizer:
+                    self.save_optimizer_state(f"{checkpoint_path}.opt.pt")
 
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
             elapsed = max(1e-6, time.perf_counter() - t_start)
             return {
                 "steps": self.global_step,

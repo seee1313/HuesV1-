@@ -170,7 +170,7 @@ class DeepSeekMoELayer(nn.Module):
                 outs.append(self.experts[exp_id](x_sorted[off:end]) * w_sorted[off:end])
                 off = end
         if outs:
-            routed_out.index_add_(0, tok_ord, torch.cat(outs, dim=0))
+            routed_out.index_add_(0, tok_ord, torch.cat(outs, dim=0).to(routed_out.dtype))
 
         counts = counts_int.float()
         if update_balance_bias and n_tokens > 0:
@@ -440,8 +440,8 @@ class HuesV2Cortex(nn.Module):
     ) -> CortexOutput:
         x = self.in_proj(token_embeds)
         if bridge is not None:
-            g = torch.sigmoid(self.bridge_gate)
-            x = x + g * bridge
+            g = torch.sigmoid(self.bridge_gate).to(x.dtype)
+            x = x + g * bridge.to(x.dtype)
 
         next_kvs = [] if use_cache else None
         next_engram_convs = [] if use_cache else None

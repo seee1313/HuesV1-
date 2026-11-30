@@ -186,6 +186,14 @@ def cmd_prepare_dataset(args: argparse.Namespace) -> None:
         with_builtin=not args.no_builtin,
         download_ru=args.download_ru,
         download_rust_repos=args.download_rust,
+        hf_ru_repo=args.hf_ru_repo,
+        hf_ru_count=args.download_hf_ru,
+        hf_chat_repo=args.hf_chat_repo,
+        hf_chat_count=args.download_hf_chat,
+        hf_rust_repo=args.hf_rust_repo,
+        hf_rust_count=args.download_hf_rust,
+        rust_repo_max_chunks=args.rust_max_chunks,
+        dedup_lines=not args.no_dedup_lines,
         ru_ratio=args.ru_ratio,
         max_total_chunks=args.max_chunks,
         seed=args.seed,
@@ -200,7 +208,7 @@ def cmd_prepare_dataset(args: argparse.Namespace) -> None:
     )
 
 
-def _read_texts_for_tok(corpus_paths: list[str]) -> list[str]:
+def _read_texts_for_tok(corpus_paths: list[str], max_docs: int = 0) -> list[str]:
     texts: list[str] = []
     for cp in corpus_paths:
         p = Path(cp)
@@ -218,11 +226,19 @@ def _read_texts_for_tok(corpus_paths: list[str]) -> list[str]:
                         texts.append(raw)
                 else:
                     texts.append(raw)
+                if max_docs > 0 and len(texts) >= max_docs:
+                    return texts
     return texts
 
 
-def cmd_train_tok(corpus_paths: list[str], out_path: str, vocab_size: int, min_freq: int) -> None:
-    texts = _read_texts_for_tok(corpus_paths)
+def cmd_train_tok(
+    corpus_paths: list[str],
+    out_path: str,
+    vocab_size: int,
+    min_freq: int,
+    max_docs: int = 40000,
+) -> None:
+    texts = _read_texts_for_tok(corpus_paths, max_docs=max_docs)
     print(f"Training ByteBPETokenizer (target_vocab={vocab_size}) on {len(texts)} docs...", flush=True)
     tok = ByteBPETokenizer()
     tok.train(
@@ -245,9 +261,19 @@ def _load_or_train_tok(
 ) -> ByteBPETokenizer:
     if tok_path.exists():
         return ByteBPETokenizer.load(tok_path)
-    texts = _read_texts_for_tok(corpus_paths)
+    texts = _read_texts_for_tok(corpus_paths, max_docs=25000)
+    print(f"Training fresh ByteBPETokenizer (target_vocab={target_vocab_size}) on {len(texts)} docs...", flush=True)
     tok = ByteBPETokenizer()
-    tok.train(texts[:8000], vocab_size=target_vocab_size, min_frequency=min_freq)
+    tok.train(
+        texts,
+        vocab_size=target_vocab_size,
+        min_frequency=min_freq,
+        progress_fn=lambda done, total, freq: (
+            print(f"  [tok] merges {done}/{total} (top_freq={freq})", flush=True)
+            if done % 2000 == 0 or done == total
+            else None
+        ),
+    )
     tok.save(tok_path)
     print(f"Trained fresh tokenizer ({tok.vocab_size}) -> {tok_path}", flush=True)
     return tok
@@ -280,6 +306,8 @@ def cmd_train(args: argparse.Namespace) -> None:
     _configure_threads(args.threads)
     cfg = _get_preset(args.preset)
     cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+    if args.no_engram_sparse:
+        cfg.engram_sparse = False
     corpus_paths = args.corpus if isinstance(args.corpus, list) else [args.corpus]
 
     pack = bool(args.pack or args.fast)
@@ -301,6 +329,10 @@ def cmd_train(args: argparse.Namespace) -> None:
             )
         if hasattr(model.cfg, "use_grad_checkpoint"):
             model.cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+        if args.no_engram_sparse:
+            for mod in model.modules():
+                if isinstance(mod, torch.nn.Embedding) and mod.sparse:
+                    mod.sparse = False
         print(f"Resumed checkpoint {args.resume} ({model.__class__.__name__}, meta={meta})", flush=True)
     elif args.baseline:
         b_cfg = BaselineConfig.from_hues_config(cfg, match=args.baseline_match)
@@ -325,6 +357,12 @@ def cmd_train(args: argparse.Namespace) -> None:
         use_cache=cache_tok,
     )
 
+    warmup_steps = (
+        args.warmup_steps
+        if args.warmup_steps >= 0
+        else (10 if args.steps <= 200 else min(100, max(10, args.steps // 20)))
+    )
+
     tcfg = TrainConfig(
         max_steps=args.steps,
         max_seconds=args.max_seconds,
@@ -332,6 +370,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         grad_accum_steps=args.grad_accum,
         seq_len=args.seq_len,
         lr=args.lr,
+        warmup_steps=warmup_steps,
         apollo_rank=args.apollo_rank,
         optimizer_type=args.opt,
         freeze_stem=args.freeze_stem,
@@ -345,8 +384,14 @@ def cmd_train(args: argparse.Namespace) -> None:
         eval_interval=args.eval_interval,
         save_interval=args.save_interval,
         log_interval=args.log_interval,
+        save_optimizer=bool(args.save_opt),
     )
     trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
+
+    opt_resume_path = args.resume_opt or (f"{args.resume}.opt.pt" if args.resume else None)
+    if opt_resume_path and Path(opt_resume_path).exists():
+        if trainer.load_optimizer_state(opt_resume_path):
+            print(f"Resumed optimizer state from {opt_resume_path}", flush=True)
 
     def _log(rec: dict) -> None:
         msg = (
@@ -521,8 +566,13 @@ def cmd_autotune(args: argparse.Namespace) -> None:
     cfg = _get_preset(args.preset)
     dev = resolve_device(args.device)
     n_cpu = os.cpu_count() or 4
+    use_ckpt = bool(args.grad_checkpoint or (dev.type == "cuda" and args.preset in ("500m", "1b")))
+    cfg.use_grad_checkpoint = use_ckpt
 
-    print(f"=== HuesV2 Speed Autotune (preset={args.preset}, device={dev}, cpu_count={n_cpu}) ===", flush=True)
+    print(
+        f"=== HuesV2 Speed Autotune (preset={args.preset}, device={dev}, cpu_count={n_cpu}, grad_ckpt={use_ckpt}) ===",
+        flush=True,
+    )
     if dev.type == "cuda":
         print(f"CUDA device: {torch.cuda.get_device_name(dev)}", flush=True)
     else:
@@ -551,11 +601,16 @@ def cmd_autotune(args: argparse.Namespace) -> None:
     else:
         thread_cands = [0]
 
-    batch_cands = [4] if args.quick else ([4, 8] if args.max_batch >= 8 else [args.max_batch])
+    if args.quick:
+        batch_cands = [min(4, args.max_batch)]
+    elif dev.type == "cuda":
+        batch_cands = [b for b in (2, 4, 8) if b <= args.max_batch] or [args.max_batch]
+    else:
+        batch_cands = [4, 8] if args.max_batch >= 8 else [args.max_batch]
     if args.max_batch not in batch_cands:
         batch_cands.append(args.max_batch)
 
-    results: list[tuple[float, int, int, float]] = []
+    results: list[tuple[float, int, int, float, float]] = []
     # Quick warmup so first-run allocation overhead doesn't skew first candidate
     if thread_cands[0] > 0:
         torch.set_num_threads(thread_cands[0])
@@ -597,21 +652,45 @@ def cmd_autotune(args: argparse.Namespace) -> None:
                 save_interval=0,
                 log_interval=1000,
             )
-            s = HuesV2Trainer(model, tcfg, pad_id=0).train(dummy_samples)
-            tps = float(s["tokens_per_sec"])
-            ms = (float(s["elapsed_sec"]) / max(1, steps)) * 1000.0
-            results.append((tps, n_th, bs, ms))
-            print(
-                f"  threads={n_th or 'auto':>2}  batch={bs:>2}  seq={args.seq_len} -> "
-                f"{tps:7.1f} tok/s ({ms:6.1f} ms/step)",
-                flush=True,
-            )
+            try:
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats(dev)
+                    torch.cuda.synchronize(dev)
+                s = HuesV2Trainer(model, tcfg, pad_id=0).train(dummy_samples)
+                vram_mb = (
+                    float(torch.cuda.max_memory_allocated(dev)) / (1024.0 ** 2)
+                    if dev.type == "cuda"
+                    else 0.0
+                )
+                tps = float(s["tokens_per_sec"])
+                ms = (float(s["elapsed_sec"]) / max(1, steps)) * 1000.0
+                results.append((tps, n_th, bs, ms, vram_mb))
+                vram_txt = f" | peak_vram={vram_mb:.0f} MiB" if dev.type == "cuda" else ""
+                print(
+                    f"  threads={n_th or 'auto':>2}  batch={bs:>2}  seq={args.seq_len} -> "
+                    f"{tps:7.1f} tok/s ({ms:6.1f} ms/step){vram_txt}",
+                    flush=True,
+                )
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                    print(f"  threads=auto  batch={bs:>2}  seq={args.seq_len} -> OOM", flush=True)
+                else:
+                    raise
 
-    best_tps, best_th, best_bs, best_ms = max(results, key=lambda x: x[0])
+    if not results:
+        print("No batch configuration fit in memory; try smaller --seq-len or --batch-size 1.", flush=True)
+        return
+
+    best_tps, best_th, best_bs, best_ms, best_vram = max(results, key=lambda x: x[0])
     th_flag = f" --threads {best_th}" if best_th > 0 else ""
+    ckpt_flag = " --grad-checkpoint" if use_ckpt else ""
+    dev_flag = f" --device {args.device}" if args.device != "auto" else ""
     print(
-        f"\nBest throughput: {best_tps:.1f} tok/s ({best_ms:.1f} ms/step)\n"
-        f"Recommended flags: --fast --batch-size {best_bs} --seq-len {args.seq_len}{th_flag}",
+        f"\nBest throughput: {best_tps:.1f} tok/s ({best_ms:.1f} ms/step"
+        + (f", peak_vram={best_vram:.0f} MiB" if best_vram > 0 else "")
+        + f")\nRecommended flags: --fast --batch-size {best_bs} --seq-len {args.seq_len}{ckpt_flag}{th_flag}{dev_flag}",
         flush=True,
     )
 
@@ -637,8 +716,16 @@ def main(argv: list[str] | None = None) -> None:
     p_ds.add_argument("--rust", nargs="*", default=[], help="Local Rust .rs/.jsonl/.md files or dirs")
     p_ds.add_argument("--huesos", default=None, help="Optional local HuesOS repo path")
     p_ds.add_argument("--no-builtin", action="store_true", help="Exclude built-in clean RU + Rust samples")
-    p_ds.add_argument("--download-ru", type=int, default=0, help="Fetch N Russian Wikipedia extracts")
-    p_ds.add_argument("--download-rust", nargs="*", default=[], help="Fetch public GitHub Rust repos (e.g. rust-lang/rustlings)")
+    p_ds.add_argument("--download-ru", type=int, default=0, help="Fetch N Russian Wikipedia extracts via API")
+    p_ds.add_argument("--download-rust", nargs="*", default=[], help="Fetch public GitHub Rust repos (e.g. rust-lang/book rust-lang/rustlings)")
+    p_ds.add_argument("--rust-max-chunks", type=int, default=2000, help="Max chunks per GitHub Rust repo (default 2000)")
+    p_ds.add_argument("--download-hf-ru", type=int, default=0, help="Stream N RU prose chunks from HuggingFace datasets (Colab)")
+    p_ds.add_argument("--hf-ru-repo", default="wikimedia/wikipedia:20231101.ru", help="HF dataset[:config] for RU prose")
+    p_ds.add_argument("--download-hf-chat", type=int, default=0, help="Stream N RU dialogue turns (<user>/<assistant>) from HF datasets")
+    p_ds.add_argument("--hf-chat-repo", default="IlyaGusev/ru_turbo_saiga", help="HF dataset[:config] for RU dialogues")
+    p_ds.add_argument("--download-hf-rust", type=int, default=0, help="Stream N Rust chunks from HF datasets")
+    p_ds.add_argument("--hf-rust-repo", default="", help="HF dataset[:config] for Rust code")
+    p_ds.add_argument("--no-dedup-lines", action="store_true", help="Disable collapsing repeated lines in local .txt files")
     p_ds.add_argument("--ru-ratio", type=float, default=0.5, help="Target fraction of Russian chunks (default 0.5)")
     p_ds.add_argument("--max-chunks", type=int, default=8000)
     p_ds.add_argument("--seed", type=int, default=42)
@@ -648,6 +735,7 @@ def main(argv: list[str] | None = None) -> None:
     p_tok.add_argument("--out", default="hues_v2_tokenizer.json")
     p_tok.add_argument("--vocab-size", type=int, default=32768)
     p_tok.add_argument("--min-freq", type=int, default=2)
+    p_tok.add_argument("--max-docs", type=int, default=40000, help="Max docs to scan for BPE vocab training (0 = all)")
 
     p_train = sub.add_parser("train", help="Train HuesV2 or BaselineGPT with APOLLO/AdamW + Cosine LR")
     p_train.add_argument("corpus", nargs="+", help="One or more paths to .jsonl or .txt files")
@@ -655,12 +743,15 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--tok", default="hues_v2_tokenizer.json")
     p_train.add_argument("--out", default="hues_v2.pt")
     p_train.add_argument("--resume", default=None)
+    p_train.add_argument("--resume-opt", default=None, help="Optional explicit optimizer state path (.opt.pt)")
+    p_train.add_argument("--save-opt", action="store_true", help="Save optimizer state (<out>.opt.pt) for smooth resume")
     p_train.add_argument("--steps", type=int, default=100)
     p_train.add_argument("--max-seconds", type=float, default=0.0)
     p_train.add_argument("--batch-size", type=int, default=2)
     p_train.add_argument("--grad-accum", type=int, default=1)
     p_train.add_argument("--seq-len", type=int, default=256)
     p_train.add_argument("--lr", type=float, default=1e-3)
+    p_train.add_argument("--warmup-steps", type=int, default=-1, help="LR warmup steps (-1 = auto)")
     p_train.add_argument("--apollo-rank", type=int, default=16)
     p_train.add_argument("--opt", choices=["apollo", "adamw"], default="apollo")
     p_train.add_argument("--freeze-stem", action="store_true")
@@ -673,8 +764,9 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--mtp-every", type=int, default=None, help="Run MTP head every N steps")
     p_train.add_argument("--stem-loops", type=int, default=None, help="Override Stem loops during train")
     p_train.add_argument("--grad-checkpoint", action="store_true")
+    p_train.add_argument("--no-engram-sparse", action="store_true", help="Use dense gradients for Engram tables")
     p_train.add_argument("--compile", action="store_true")
-    p_train.add_argument("--fast", action="store_true", help="Enable fast CPU preset (--pack --cache-tok --mtp-every 3 --stem-loops 2)")
+    p_train.add_argument("--fast", action="store_true", help="Enable fast preset (--pack --cache-tok --mtp-every 3 --stem-loops 2)")
     p_train.add_argument("--baseline", action="store_true", help="Train dense BaselineGPT instead of HuesV2")
     p_train.add_argument("--baseline-match", choices=["active", "total"], default="active")
     p_train.add_argument("--eval-interval", type=int, default=25)
@@ -724,6 +816,7 @@ def main(argv: list[str] | None = None) -> None:
     p_tune.add_argument("--max-batch", type=int, default=8)
     p_tune.add_argument("--steps", type=int, default=3)
     p_tune.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p_tune.add_argument("--grad-checkpoint", action="store_true")
     p_tune.add_argument("--quick", action="store_true")
 
     p_chat = sub.add_parser("chat", help="Launch interactive HuesV2 chat with sleep consolidation")
@@ -731,6 +824,8 @@ def main(argv: list[str] | None = None) -> None:
     p_chat.add_argument("--ckpt", default="hues_v2.pt")
     p_chat.add_argument("--tok", default="hues_v2_tokenizer.json")
     p_chat.add_argument("--archive", default="hues_v2_archive.sqlite3")
+    p_chat.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p_chat.add_argument("--max-new-tokens", type=int, default=128)
     p_chat.add_argument("--temp", type=float, default=0.0)
     p_chat.add_argument("--rep-penalty", type=float, default=1.08)
     p_chat.add_argument("--freq-penalty", type=float, default=0.0)
@@ -746,7 +841,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "prepare-dataset":
         cmd_prepare_dataset(args)
     elif args.command == "train-tok":
-        cmd_train_tok(args.corpus, args.out, args.vocab_size, args.min_freq)
+        cmd_train_tok(args.corpus, args.out, args.vocab_size, args.min_freq, max_docs=args.max_docs)
     elif args.command == "train":
         cmd_train(args)
     elif args.command == "bench":
@@ -765,6 +860,8 @@ def main(argv: list[str] | None = None) -> None:
             repetition_penalty=args.rep_penalty,
             frequency_penalty=args.freq_penalty,
             no_repeat_ngram_size=args.no_repeat_ngram,
+            max_new_tokens=args.max_new_tokens,
+            device=args.device,
         )
 
 

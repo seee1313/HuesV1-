@@ -24,6 +24,7 @@ class BaselineConfig:
     max_seq_len: int = 512
     rope_theta: float = 10000.0
     norm_eps: float = 1e-6
+    use_grad_checkpoint: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
@@ -38,7 +39,8 @@ class BaselineConfig:
 
     @classmethod
     def from_dict(cls, data: dict) -> "BaselineConfig":
-        return cls(**dict(data))
+        valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid)
 
     @classmethod
     def from_hues_config(
@@ -85,6 +87,7 @@ class BaselineConfig:
             max_seq_len=hues_cfg.max_seq_len,
             rope_theta=hues_cfg.rope_theta,
             norm_eps=hues_cfg.norm_eps,
+            use_grad_checkpoint=hues_cfg.use_grad_checkpoint,
         )
 
 
@@ -150,15 +153,37 @@ class BaselineGPT(nn.Module):
             else None
         )
 
+        can_ckpt = (
+            self.cfg.use_grad_checkpoint
+            and self.training
+            and not use_cache
+            and torch.is_grad_enabled()
+        )
         next_kvs = [] if use_cache else None
         for idx, layer in enumerate(self.layers):
             pkv = past_kvs[idx] if past_kvs is not None else None
-            x, nkv = layer(
-                x,
-                past_kv=pkv,
-                use_cache=use_cache,
-                key_padding_mask=key_padding_mask,
-            )
+            if can_ckpt:
+                def _run_blk(
+                    h_in: torch.Tensor,
+                    _blk: BaselineBlock = layer,
+                ) -> torch.Tensor:
+                    h_out, _ = _blk(
+                        h_in,
+                        past_kv=None,
+                        use_cache=False,
+                        key_padding_mask=key_padding_mask,
+                    )
+                    return h_out
+
+                x = torch.utils.checkpoint.checkpoint(_run_blk, x, use_reentrant=False)
+                nkv = None
+            else:
+                x, nkv = layer(
+                    x,
+                    past_kv=pkv,
+                    use_cache=use_cache,
+                    key_padding_mask=key_padding_mask,
+                )
             if use_cache and next_kvs is not None:
                 next_kvs.append(nkv)
 
@@ -172,7 +197,7 @@ class BaselineGPT(nn.Module):
         }
         if targets is not None:
             loss = F.cross_entropy(
-                logits.reshape(-1, self.cfg.vocab_size),
+                logits.float().reshape(-1, self.cfg.vocab_size),
                 targets.reshape(-1),
                 ignore_index=pad_id,
             )

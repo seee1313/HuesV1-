@@ -55,10 +55,10 @@ python -m py_compile HuesV1Pro.py hues_v2/*.py tests/*.py
 - `hues_v2/engram.py` и `hues_v2/titans.py` — условная память O(1) (*Engram*) и онлайн-нейропамять по удивлению (*Titans LTM*);
 - `hues_v2/apollo.py` и `hues_v2/sleep.py` — экономный оптимизатор *APOLLO* и 3-фазный сон с *Replay*, дедупликацией в SQLite/`zlib` и *Eval-гейтом* с откатом;
 - `hues_v2/data_huesos.py` — фильтрация и структурная нарезка корпуса `HuesOS` без `third_party/` и табличного шума;
-- `hues_v2/datasets.py` — конструктор сбалансированных датасетов (чистый русский + Rust/HuesOS, дедупликация, опциональная подгрузка из Википедии и GitHub и защита от утечек eval-строк бенчмарков);
+- `hues_v2/datasets.py` — конструктор сбалансированных датасетов (чистый русский + Rust/HuesOS, дедупликация строк и чанков, потоковая подгрузка с Википедии, GitHub и HuggingFace `datasets` в Google Colab, защита от утечек eval-строк бенчмарков);
 - `hues_v2/baseline.py` — плотная модель сравнения `BaselineGPT` (SwiGLU + RoPE + GQA + RMSNorm), автоматически подгоняемая по числу активных или полных параметров `HuesV2`;
 - `hues_v2/benchmark.py` — 2 независимых бенчмарка: **русский язык и грамотность** (held-out PPL/BPB, 40 минимальных орфографо-грамматических пар, проверка генерации) и **код на Rust** (held-out PPL/BPB, 32 минимальные синтаксические/borrow-пары, структурный разбор и опциональная проверка `rustc`);
-- `hues_v2/trainer.py` и `hues_v2/chat.py` — потоковый тренировочный цикл с `Cosine LR + Val PPL`, упаковкой последовательностей (`--pack`), кэшем токенизации, прореживанием MTP, выбором числа циклов Ствола, `AMP` (`--device cuda/cpu`, `--amp`), `grad_checkpoint` и интерактивный терминал (`/tags`, `/teach`, `/feed`, `/sleep`, `/stats`).
+- `hues_v2/trainer.py` и `hues_v2/chat.py` — потоковый тренировочный цикл с `Cosine LR + Val PPL`, 0-pad стрим-упаковкой (`--pack`), кэшем токенизации, сохранением/возобновлением состояния оптимизатора (`--save-opt`), `AMP` (`--device cuda/cpu`, `--amp`), `grad_checkpoint` для Ствола и Коры, `autotune` и интерактивный терминал (`/tags`, `/teach`, `/feed`, `/sleep`, `/stats`, `--device cuda`).
 
 Быстрые команды:
 
@@ -69,8 +69,10 @@ python -m hues_v2 smoke
 
 # 1. Сборка сбалансированного RU + Rust датасета (с защитой от утечек бенчмарков)
 python -m hues_v2 prepare-dataset --out balanced_dataset.jsonl --ru-ratio 0.55 --download-ru 1500 --download-rust seee1313/HuesOS rust-lang/rustlings
-# Либо из локальных файлов + чекаута HuesOS:
-python -m hues_v2 prepare-dataset --out balanced_dataset.jsonl --huesos /path/to/HuesOS --download-ru 1500 --ru-ratio 0.55
+# Для Colab / 500m (потоково из HuggingFace datasets + официальные учебники Rust на GitHub):
+python -m hues_v2 prepare-dataset --out ds_500m.jsonl --ru-ratio 0.55 --max-chunks 60000 \
+  --download-hf-ru 25000 --download-hf-chat 10000 \
+  --download-rust rust-lang/book rust-lang/rust-by-example rust-lang/rustlings seee1313/HuesOS
 
 # 2. Обучение Byte-BPE токенизатора и быстрая тренировка (--fast = --pack --cache-tok --mtp-every 3 --stem-loops 2)
 python -m hues_v2 train-tok balanced_dataset.jsonl --out hues_v2_tokenizer.json --vocab-size 8192
@@ -101,10 +103,10 @@ python -m hues_v2 train huesos_corpus.jsonl ru_dialogue.jsonl --preset small --t
 - `--fast` — включает оптимальный ускоренный профиль (`--pack --cache-tok --mtp-every 3 --stem-loops 2`), сохраняя полную совместимость чекпоинтов;
 - `--pack` / `--cache-tok` — упаковка коротких фрагментов без `<pad>`-потерь и кэш токенизированного корпуса в `.tokcache.*.pt`;
 - `--mtp-every N` / `--stem-loops K` — вычисление тяжёлой MTP-головы раз в `N` шагов и настройка глубины рекурсии Ствола при обучении;
-- `--device auto|cpu|cuda`, `--amp auto|bf16|fp16|none`, `--threads N`, `--opt apollo|adamw`, `--grad-checkpoint`, `--max-seconds S`, `--compile`;
+- `--device auto|cpu|cuda`, `--amp auto|bf16|fp16|none`, `--threads N`, `--opt apollo|adamw`, `--grad-checkpoint`, `--save-opt`, `--warmup-steps N`, `--max-seconds S`, `--compile`;
 - `--baseline` / `--baseline-match active|total` — обучение плотной модели сравнения `BaselineGPT` через единый `train` CLI.
 
-> На CPU без AVX-512 BF16 (включая Ryzen 5 7430U / Zen 3) обучение пресета `small` в `FP32` (без `--bf16`) с `--fast` и `--threads 6` работает заметно быстрее `BF16`, а для `500m`/`1b` на CUDA или при нехватке RAM используйте `--bf16` и `--grad-checkpoint`. По умолчанию в `chat` используется `--no-repeat-ngram 3 --rep-penalty 1.08 --freq-penalty 0.0`.
+> На CPU без AVX-512 BF16 (включая Ryzen 5 7430U / Zen 3) обучение пресета `small` в `FP32` (без `--bf16`) с `--fast` и `--threads 2` (подтверждено `autotune`) работает заметно быстрее `BF16`, а для `500m`/`1b` на Colab T4 CUDA используйте `--device cuda --amp fp16 --grad-checkpoint --save-opt`. По умолчанию в `chat` используется `--no-repeat-ngram 3 --rep-penalty 1.08 --freq-penalty 0.0`.
 
 ## Безопасность и сохранения
 

@@ -96,7 +96,7 @@ class HuesV2Model(nn.Module):
         if targets is not None:
             vocab_sz = self.cfg.vocab_size
             cortex_loss = F.cross_entropy(
-                cortex_out.logits.reshape(-1, vocab_sz),
+                cortex_out.logits.float().reshape(-1, vocab_sz),
                 targets.reshape(-1),
                 ignore_index=pad_id,
             )
@@ -107,7 +107,7 @@ class HuesV2Model(nn.Module):
                     if seq_len <= step_i:
                         continue
                     t_shifted = targets[:, step_i:].reshape(-1)
-                    l_shifted = m_logits[:, :-step_i, :].reshape(-1, vocab_sz)
+                    l_shifted = m_logits[:, :-step_i, :].float().reshape(-1, vocab_sz)
                     mtp_loss = mtp_loss + F.cross_entropy(
                         l_shifted, t_shifted, ignore_index=pad_id
                     )
@@ -121,14 +121,14 @@ class HuesV2Model(nn.Module):
                     if key_padding_mask is not None:
                         lengths = key_padding_mask.long().sum(dim=1).clamp(min=1) - 1
                         b_idx = torch.arange(input_ids.shape[0], device=input_ids.device)
-                        pred_tag_logits = stem_out.tag_logits[b_idx, lengths, :n_anchor]
+                        pred_tag_logits = stem_out.tag_logits[b_idx, lengths, :n_anchor].float()
                     else:
-                        pred_tag_logits = stem_out.tag_logits[:, -1, :n_anchor]
-                    tgt_anchor = tag_targets[:, :n_anchor].to(pred_tag_logits.dtype)
+                        pred_tag_logits = stem_out.tag_logits[:, -1, :n_anchor].float()
+                    tgt_anchor = tag_targets[:, :n_anchor].float()
                     tag_loss = F.binary_cross_entropy_with_logits(pred_tag_logits, tgt_anchor)
                 else:
-                    pred_tag_logits = stem_out.tag_logits[..., :n_anchor]
-                    tgt_anchor = tag_targets[..., :n_anchor].to(pred_tag_logits.dtype)
+                    pred_tag_logits = stem_out.tag_logits[..., :n_anchor].float()
+                    tgt_anchor = tag_targets[..., :n_anchor].float()
                     if key_padding_mask is not None:
                         mask = key_padding_mask.unsqueeze(-1).expand_as(pred_tag_logits)
                         if bool(mask.any()):
@@ -140,7 +140,7 @@ class HuesV2Model(nn.Module):
                             pred_tag_logits, tgt_anchor
                         )
 
-            ponder = stem_out.ponder_loss if stem_out.ponder_loss is not None else 0.0
+            ponder = stem_out.ponder_loss.float() if stem_out.ponder_loss is not None else 0.0
             total_loss = cortex_loss + 0.25 * mtp_loss + 0.20 * tag_loss + 0.01 * ponder
 
             result["loss"] = total_loss

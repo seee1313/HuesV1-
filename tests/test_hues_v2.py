@@ -837,6 +837,164 @@ class HuesV2ModelTests(unittest.TestCase):
         self.assertIn("exintro=1", seen_urls[0])
         self.assertIn("exlimit=20", seen_urls[0])
 
+    def test_grad_checkpoint_stem_cortex_baseline_and_optimizer_resume(self):
+        from hues_v2 import (
+            BaselineConfig,
+            BaselineGPT,
+            ByteBPETokenizer,
+            HuesV2Config,
+            HuesV2Model,
+            HuesV2Trainer,
+            TrainConfig,
+            load_any_checkpoint,
+            load_training_samples,
+        )
+
+        torch.manual_seed(101)
+        cfg = HuesV2Config.tiny_debug()
+        cfg.use_grad_checkpoint = True
+        cfg.stem_max_loops = 4
+        cfg.stem_bptt_loops = 2
+
+        docs = [
+            "HuesOS использует микроядро на Rust и файловую систему HxFS v7.",
+            "<user> Что такое HxFS? <assistant> Это файловая система с Copy-on-Write.",
+            "pub fn init_ring() -> usize { 42 }",
+        ] * 4
+        tok = ByteBPETokenizer()
+        tok.train(docs, vocab_size=cfg.vocab_size, min_frequency=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            corp = tmp_p / "corp.txt"
+            corp.write_text("\n".join(docs), encoding="utf-8")
+            ckpt_p = tmp_p / "model.pt"
+            samples = load_training_samples(corp, tok, num_tags=cfg.num_tags, seq_len=48)
+
+            m = HuesV2Model(cfg)
+            tcfg1 = TrainConfig(
+                max_steps=4,
+                batch_size=2,
+                seq_len=48,
+                lr=2e-3,
+                warmup_steps=1,
+                apollo_rank=8,
+                pack_sequences=True,
+                save_optimizer=True,
+                eval_interval=4,
+                save_interval=4,
+            )
+            tr1 = HuesV2Trainer(m, tcfg1, pad_id=tok.pad_id)
+            tr1.train(samples, checkpoint_path=ckpt_p)
+            opt_p = Path(f"{ckpt_p}.opt.pt")
+            self.assertTrue(ckpt_p.exists())
+            self.assertTrue(opt_p.exists())
+
+            m2, _ = load_any_checkpoint(ckpt_p)
+            m2.cfg.use_grad_checkpoint = True
+            tr2 = HuesV2Trainer(m2, tcfg1, pad_id=tok.pad_id)
+            loaded_ok = tr2.load_optimizer_state(opt_p)
+            self.assertTrue(loaded_ok)
+            self.assertGreater(len(tr2.optimizer.state), 0)
+            first_state = next(iter(tr2.optimizer.state.values()))
+            self.assertEqual(first_state["step"], 4)
+            # Switching Engram sparse->dense mid-resume must not crash ApolloOptimizer
+            for mod in m2.modules():
+                if isinstance(mod, torch.nn.Embedding) and mod.sparse:
+                    mod.sparse = False
+            s2 = tr2.train(samples)
+            self.assertEqual(s2["steps"], 4)
+
+        b_cfg = BaselineConfig.from_hues_config(cfg, match="active")
+        self.assertTrue(b_cfg.use_grad_checkpoint)
+        bm = BaselineGPT(b_cfg)
+        bm.train()
+        x = torch.randint(4, b_cfg.vocab_size, (2, 16))
+        out = bm(x, targets=x)
+        out["loss"].backward()
+        self.assertTrue(any(p.grad is not None for p in bm.layers.parameters()))
+
+    def test_dedup_repeated_lines_and_hf_streaming_parser(self):
+        import sys
+        import types
+        from hues_v2 import build_balanced_dataset, dedup_repeated_lines, fetch_hf_corpus
+
+        song = (
+            "Один на Ниве в открытом поле, и ветер дует издалека.\n"
+            "Вы не поверите, машина-вездеход едет через лес.\n"
+            "Один на Ниве в открытом поле, и ветер дует издалека.\n"
+            "Один на Ниве в открытом поле, и ветер дует издалека.\n"
+            "pub fn ok() {\n"
+            "}\n"
+            "}\n"
+        )
+        cleaned = dedup_repeated_lines(song, max_line_repeats=1)
+        self.assertEqual(cleaned.count("Один на Ниве в открытом поле"), 1)
+        self.assertEqual(cleaned.count("}"), 2)
+
+        def _fake_load_dataset(repo_id, cfg_name=None, split="train", streaming=True):
+            if repo_id == "fake/ru":
+                return [
+                    {
+                        "text": (
+                            "Подробный чистый русский текст о науке, истории и проектировании программных систем. "
+                            "Регулярное тестирование и аккуратная работа с памятью гарантируют надёжность ядра. "
+                        ) * 2
+                    }
+                ]
+            if repo_id == "fake/chat":
+                return [
+                    {
+                        "messages": [
+                            {"role": "user", "content": "Привет! Объясни, как устроен кэш процессора?"},
+                            {"role": "assistant", "content": "Привет! Кэш процессора хранит часто используемые данные рядом с ядром для быстрого доступа."},
+                        ]
+                    },
+                    {
+                        "instruction": "Зачем нужен Borrow Checker в Rust?",
+                        "input": "",
+                        "output": "Он проверяет права владения и ссылки на этапе компиляции без сборщика мусора.",
+                    },
+                ]
+            return [
+                {"content": "pub fn add_pair(a: u64, b: u64) -> u64 {\n    a.saturating_add(b)\n}\n"}
+            ]
+
+        fake_mod = types.ModuleType("datasets")
+        fake_mod.load_dataset = _fake_load_dataset
+        old_mod = sys.modules.get("datasets")
+        sys.modules["datasets"] = fake_mod
+        try:
+            ru_c = fetch_hf_corpus("fake/ru:main", kind="ru", target_chunks=5)
+            ch_c = fetch_hf_corpus("fake/chat", kind="chat", target_chunks=5)
+            rs_c = fetch_hf_corpus("fake/rust", kind="rust", target_chunks=5)
+            self.assertEqual(len(ru_c), 1)
+            self.assertEqual(len(ch_c), 2)
+            self.assertTrue(all("<user>" in c.text and "<assistant>" in c.text for c in ch_c))
+            self.assertEqual(len(rs_c), 1)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                ds_p = Path(tmp) / "hf_ds.jsonl"
+                st = build_balanced_dataset(
+                    ds_p,
+                    with_builtin=True,
+                    hf_ru_repo="fake/ru",
+                    hf_ru_count=2,
+                    hf_chat_repo="fake/chat",
+                    hf_chat_count=2,
+                    hf_rust_repo="fake/rust",
+                    hf_rust_count=2,
+                    max_total_chunks=200,
+                )
+                self.assertGreater(st["total_chunks"], 10)
+                txt_all = ds_p.read_text(encoding="utf-8")
+                self.assertIn("Borrow Checker", txt_all)
+        finally:
+            if old_mod is None:
+                sys.modules.pop("datasets", None)
+            else:
+                sys.modules["datasets"] = old_mod
+
 
 if __name__ == "__main__":
     unittest.main()
