@@ -58,6 +58,10 @@ class HuesV2Config:
     rope_theta: float = 10000.0
     norm_eps: float = 1e-6
 
+    # Runtime / Memory optimizations (preserve checkpoint state_dict compatibility)
+    engram_sparse: bool = True
+    use_grad_checkpoint: bool = False
+
     def __post_init__(self) -> None:
         self.engram_layers = tuple(self.engram_layers)
         self.titans_layers = tuple(self.titans_layers)

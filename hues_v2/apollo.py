@@ -1,17 +1,59 @@
 """APOLLO-style memory-efficient optimizer for 16GB RAM LLM training."""
 
 import math
+from typing import Iterable
 import torch
 from torch.optim import Optimizer
+
+
+@torch.no_grad()
+def clip_grad_norm_safe(
+    parameters: Iterable[torch.Tensor],
+    max_norm: float = 1.0,
+) -> float:
+    """
+    Clip gradient L2 norm safely across both dense and sparse gradients
+    regardless of PyTorch version.
+    """
+    params = [p for p in parameters if p.grad is not None]
+    if not params:
+        return 0.0
+    try:
+        norm = torch.nn.utils.clip_grad_norm_(params, max_norm=max_norm)
+        return float(norm)
+    except RuntimeError:
+        sq_total = 0.0
+        coalesced_sparse: dict[int, torch.Tensor] = {}
+        for p in params:
+            g = p.grad
+            if g is None:
+                continue
+            if g.is_sparse:
+                g_sp = g.coalesce()
+                coalesced_sparse[id(p)] = g_sp
+                p.grad = g_sp
+                vals = g_sp.values()
+                sq_total += float(vals.float().pow(2).sum().item())
+            else:
+                sq_total += float(g.float().pow(2).sum().item())
+        total_norm = math.sqrt(sq_total)
+        if max_norm > 0 and total_norm > max_norm:
+            coef = max_norm / (total_norm + 1e-6)
+            for p in params:
+                g = p.grad
+                if g is not None:
+                    g.mul_(coef)
+        return total_norm
 
 
 class ApolloOptimizer(Optimizer):
     """
     Approximated Gradient Scaling for Memory-Efficient LLM Optimization (APOLLO).
-    - Dense 2D matrices: maintains Adam moments inside a low-rank subspace and scales
-      gradients per channel so update RMS matches full AdamW.
-    - Large sparse tables (vocab embeddings / Engram banks): uses 1D row-wise RMS scaling
-      over active rows only, keeping optimizer memory tiny without cross-token mixing.
+    - Dense 2D matrices: maintains Adam moments inside a cached low-rank subspace and
+      scales gradients per channel so update RMS matches full AdamW.
+    - Large sparse tables (vocab embeddings / Engram banks, dense or grad.is_sparse):
+      uses 1D row-wise RMS scaling over active rows only, keeping optimizer memory tiny
+      and avoiding dense gradient scans.
     """
 
     def __init__(
@@ -80,10 +122,34 @@ class ApolloOptimizer(Optimizer):
                 if p.grad is None:
                     continue
                 grad = p.grad
-                if grad.is_sparse:
-                    raise RuntimeError("ApolloOptimizer does not support sparse gradients")
-
                 state = self.state[p]
+
+                if grad.is_sparse:
+                    g_sp = grad.coalesce()
+                    idx = g_sp.indices()[0]
+                    vals = g_sp.values()
+                    g_act = vals if vals.dtype == torch.float32 else vals.float()
+
+                    if len(state) == 0:
+                        state["step"] = 0
+                        state["row_sq"] = torch.zeros(
+                            (p.shape[0], 1), device=p.device, dtype=torch.float32
+                        )
+
+                    state["step"] += 1
+                    if idx.numel() > 0:
+                        bc2 = 1.0 - beta2 ** state["step"]
+                        row_mean_sq = (g_act * g_act).mean(dim=1, keepdim=True)
+                        row_sq = state["row_sq"]
+                        row_sq_act = row_sq[idx].mul_(beta2).add_(row_mean_sq, alpha=1.0 - beta2)
+                        row_sq[idx] = row_sq_act
+                        denom = (row_sq_act / bc2).sqrt_().add_(eps)
+                        p_sub = p[idx]
+                        if wd != 0.0:
+                            p_sub = p_sub * (1.0 - lr * wd)
+                        p[idx] = p_sub - (lr * (g_act / denom)).to(p.dtype)
+                    continue
+
                 is_sparse_table = p.ndim == 2 and p.shape[0] > max_dense_rows
                 use_apollo = (
                     (not is_sparse_table)
@@ -115,6 +181,7 @@ class ApolloOptimizer(Optimizer):
                             (outer_dim, eff_rank), device=p.device, dtype=torch.float32
                         )
                         state["inner_dim"] = inner_dim
+                        state["proj"] = None
                     else:
                         state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                         state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
@@ -122,7 +189,7 @@ class ApolloOptimizer(Optimizer):
                 state["step"] += 1
                 step_num = state["step"]
 
-                grad_f = grad.float()
+                grad_f = grad if grad.dtype == torch.float32 else grad.float()
                 bc1 = 1.0 - beta1 ** step_num
                 bc2 = 1.0 - beta2 ** step_num
 
@@ -133,13 +200,15 @@ class ApolloOptimizer(Optimizer):
                         g_act = grad_f[active_mask]
                         row_mean_sq = (g_act * g_act).mean(dim=1, keepdim=True)
                         row_sq = state["row_sq"]
-                        row_sq[active_mask] = (
-                            beta2 * row_sq[active_mask] + (1.0 - beta2) * row_mean_sq
+                        row_sq_act = row_sq[active_mask].mul_(beta2).add_(
+                            row_mean_sq, alpha=1.0 - beta2
                         )
-                        denom = (row_sq[active_mask] / bc2).sqrt().add_(eps)
+                        row_sq[active_mask] = row_sq_act
+                        denom = (row_sq_act / bc2).sqrt_().add_(eps)
+                        p_sub = p[active_mask]
                         if wd != 0.0:
-                            p[active_mask] *= 1.0 - lr * wd
-                        p[active_mask] -= (lr * (g_act / denom)).to(p.dtype)
+                            p_sub = p_sub * (1.0 - lr * wd)
+                        p[active_mask] = p_sub - (lr * (g_act / denom)).to(p.dtype)
                     continue
 
                 if wd != 0.0:
@@ -155,16 +224,29 @@ class ApolloOptimizer(Optimizer):
                     p.add_((exp_avg / denom).to(p.dtype), alpha=-step_size)
                     continue
 
-                # Periodic refresh of random projection seed
-                if interval > 0 and step_num % interval == 1:
-                    state["proj_seed"] = (state["proj_seed"] * 1103515245 + 12345) & 0x7FFFFFFF
+                # Periodic refresh of random projection matrix (cached between intervals)
+                should_refresh = (
+                    state.get("proj") is None
+                    or state["proj"].device != p.device
+                    or (interval > 0 and step_num % interval == 1)
+                )
+                if should_refresh:
+                    if interval > 0 and step_num % interval == 1:
+                        state["proj_seed"] = (
+                            state["proj_seed"] * 1103515245 + 12345
+                        ) & 0x7FFFFFFF
+                    state["proj"] = self._make_projection(
+                        state["inner_dim"],
+                        state["eff_rank"],
+                        state["proj_seed"],
+                        p.device,
+                        torch.float32,
+                    )
 
                 proj_left = state["proj_left"]
                 eff_rank = state["eff_rank"]
                 inner_dim = state["inner_dim"]
-                proj = self._make_projection(
-                    inner_dim, eff_rank, state["proj_seed"], p.device, torch.float32
-                )
+                proj = state["proj"]
 
                 g_mat = grad_f if proj_left else grad_f.t()  # [outer_dim, inner_dim]
                 g_sub = g_mat @ proj  # [outer_dim, eff_rank]
@@ -176,17 +258,21 @@ class ApolloOptimizer(Optimizer):
 
                 m_hat = exp_avg / bc1
                 v_hat = exp_avg_sq / bc2
-                u_sub = m_hat / (v_hat.sqrt() + eps)
+                u_sub = m_hat / (v_hat.sqrt_() + eps)
 
                 if eff_rank == 1:
-                    u_rms = u_sub.norm() / math.sqrt(max(1, u_sub.numel()))
-                    g_rms = g_mat.norm() / math.sqrt(max(1, g_mat.numel()))
+                    u_rms = torch.linalg.vector_norm(u_sub) / math.sqrt(max(1, u_sub.numel()))
+                    g_rms = torch.linalg.vector_norm(g_mat) / math.sqrt(max(1, g_mat.numel()))
                     scale_factor = (u_rms / (g_rms + eps)).clamp(max=scale_clip)
                     scaled_grad = g_mat * scale_factor
                 else:
                     # Match AdamW step RMS along the inner dimension: rms(g_mat * scale) == rms(u_sub)
-                    u_rms = u_sub.norm(dim=1, keepdim=True) / math.sqrt(eff_rank)
-                    g_rms = g_mat.norm(dim=1, keepdim=True) / math.sqrt(inner_dim)
+                    u_rms = torch.linalg.vector_norm(u_sub, dim=1, keepdim=True) / math.sqrt(
+                        eff_rank
+                    )
+                    g_rms = torch.linalg.vector_norm(g_mat, dim=1, keepdim=True) / math.sqrt(
+                        inner_dim
+                    )
                     ch_scale = (u_rms / (g_rms + eps)).clamp(max=scale_clip)
                     scaled_grad = g_mat * ch_scale
 

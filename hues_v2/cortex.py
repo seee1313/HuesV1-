@@ -119,6 +119,7 @@ class DeepSeekMoELayer(nn.Module):
         x: torch.Tensor,
         tag_prior: torch.Tensor | None = None,
         update_balance_bias: bool = False,
+        bias_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
         bsz, seq_len, dim = x.shape
         x_flat = x.reshape(-1, dim)
@@ -128,7 +129,8 @@ class DeepSeekMoELayer(nn.Module):
 
         logits = self.router(x_flat).float()
         raw_probs = F.softmax(logits, dim=-1)
-        biased_scores = raw_probs + self.expert_bias.unsqueeze(0)
+        cur_bias = self.expert_bias if bias_override is None else bias_override
+        biased_scores = raw_probs + cur_bias.unsqueeze(0)
 
         if tag_prior is not None:
             if tag_prior.shape[1] == 1 and seq_len > 1:
@@ -148,18 +150,29 @@ class DeepSeekMoELayer(nn.Module):
         top_weights = top_weights / top_weights.sum(dim=-1, keepdim=True).clamp(min=1e-9)
 
         routed_out = torch.zeros_like(x_flat)
-        counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
+        if n_tokens == 0:
+            counts = torch.zeros(self.n_experts, device=x.device, dtype=torch.float32)
+            return shared_out.view(bsz, seq_len, dim), counts, 0.0
 
-        active_experts = torch.nonzero(counts > 0, as_tuple=False).flatten().tolist()
-        for exp_id in active_experts:
-            token_mask, rank_idx = torch.where(top_idx == exp_id)
-            if token_mask.numel() == 0:
-                continue
-            exp_in = x_flat[token_mask]
-            exp_out = self.experts[exp_id](exp_in)
-            w = top_weights[token_mask, rank_idx].unsqueeze(-1).to(exp_out.dtype)
-            routed_out.index_add_(0, token_mask, exp_out * w)
+        flat_e = top_idx.reshape(-1)
+        flat_w = top_weights.reshape(-1)
+        order = torch.argsort(flat_e, stable=False)
+        counts_int = torch.bincount(flat_e, minlength=self.n_experts)
+        tok_ord = torch.div(order, k, rounding_mode="floor")
+        x_sorted = x_flat[tok_ord]
+        w_sorted = flat_w[order].unsqueeze(-1).to(x_flat.dtype)
 
+        outs: list[torch.Tensor] = []
+        off = 0
+        for exp_id, cnt in enumerate(counts_int.tolist()):
+            if cnt > 0:
+                end = off + cnt
+                outs.append(self.experts[exp_id](x_sorted[off:end]) * w_sorted[off:end])
+                off = end
+        if outs:
+            routed_out.index_add_(0, tok_ord, torch.cat(outs, dim=0))
+
+        counts = counts_int.float()
         if update_balance_bias and n_tokens > 0:
             self.update_load_balance_bias(counts)
 
@@ -266,6 +279,7 @@ class HuesV2CortexLayer(nn.Module):
                 conv_kernel=cfg.engram_conv_kernel,
                 norm_eps=cfg.norm_eps,
                 seed_offset=layer_idx,
+                sparse=cfg.engram_sparse,
             )
             if layer_idx in cfg.engram_layers
             else None
@@ -308,6 +322,7 @@ class HuesV2CortexLayer(nn.Module):
         titans_state: TitansState | None = None,
         update_titans: bool = False,
         update_moe_bias: bool = False,
+        bias_override: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor] | None,
@@ -349,6 +364,7 @@ class HuesV2CortexLayer(nn.Module):
             self.moe_norm(x),
             tag_prior=tag_prior,
             update_balance_bias=update_moe_bias,
+            bias_override=bias_override,
         )
         x = x + moe_out
         return x, next_kv, next_engram_conv, next_titans, counts, entropy
@@ -420,6 +436,7 @@ class HuesV2Cortex(nn.Module):
         titans_states: dict[int, TitansState] | None = None,
         update_titans: bool = False,
         update_moe_bias: bool = False,
+        grad_checkpoint: bool = False,
     ) -> CortexOutput:
         x = self.in_proj(token_embeds)
         if bridge is not None:
@@ -431,24 +448,66 @@ class HuesV2Cortex(nn.Module):
         next_titans: dict[int, TitansState] = {}
         loads: list[torch.Tensor] = []
         entropies: list[float] = []
+        can_ckpt = (
+            grad_checkpoint
+            and self.training
+            and not use_cache
+            and torch.is_grad_enabled()
+        )
 
         for idx, layer in enumerate(self.layers):
             pkv = past_kvs[idx] if past_kvs is not None else None
             pec = past_engram_convs[idx] if past_engram_convs is not None else None
             t_state = titans_states.get(idx) if titans_states is not None else None
-            x, nkv, nec, nt_state, counts, ent = layer(
-                x,
-                token_ids=token_ids,
-                prev_tokens=prev_tokens,
-                tag_prior=tag_prior,
-                past_kv=pkv,
-                past_engram_conv=pec,
-                use_cache=use_cache,
-                key_padding_mask=key_padding_mask,
-                titans_state=t_state,
-                update_titans=update_titans,
-                update_moe_bias=update_moe_bias,
-            )
+            if can_ckpt and not (layer.titans is not None and update_titans):
+                bias_snap = layer.moe.expert_bias.detach().clone()
+
+                def _run_layer(
+                    h_in: torch.Tensor,
+                    b_snap: torch.Tensor,
+                    tp_in: torch.Tensor | None,
+                    _layer: HuesV2CortexLayer = layer,
+                    _t_state: TitansState | None = t_state,
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                    h_out, _, _, _, l_counts, l_ent = _layer(
+                        h_in,
+                        token_ids=token_ids,
+                        prev_tokens=prev_tokens,
+                        tag_prior=tp_in,
+                        past_kv=None,
+                        past_engram_conv=None,
+                        use_cache=False,
+                        key_padding_mask=key_padding_mask,
+                        titans_state=_t_state,
+                        update_titans=False,
+                        update_moe_bias=False,
+                        bias_override=b_snap,
+                    )
+                    return h_out, l_counts, h_out.new_tensor(l_ent)
+
+                x, counts, ent_t = torch.utils.checkpoint.checkpoint(
+                    _run_layer, x, bias_snap, tag_prior, use_reentrant=False
+                )
+                ent = float(ent_t.item())
+                nkv = None
+                nec = None
+                nt_state = t_state
+                if update_moe_bias and x.shape[0] * x.shape[1] > 0:
+                    layer.moe.update_load_balance_bias(counts.detach())
+            else:
+                x, nkv, nec, nt_state, counts, ent = layer(
+                    x,
+                    token_ids=token_ids,
+                    prev_tokens=prev_tokens,
+                    tag_prior=tag_prior,
+                    past_kv=pkv,
+                    past_engram_conv=pec,
+                    use_cache=use_cache,
+                    key_padding_mask=key_padding_mask,
+                    titans_state=t_state,
+                    update_titans=update_titans,
+                    update_moe_bias=update_moe_bias,
+                )
             if use_cache and next_kvs is not None:
                 next_kvs.append(nkv)
             if use_cache and next_engram_convs is not None:
