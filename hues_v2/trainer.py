@@ -61,8 +61,10 @@ def pack_training_samples(
     seed: int = 42,
 ) -> list[tuple[list[int], torch.Tensor]]:
     """
-    Pack variable-length tokenized documents into dense sequences up to seq_len
-    to eliminate wasted <pad> compute while keeping per-token tag supervision.
+    Pack variable-length tokenized documents into full seq_len chunks:
+    - Large pools (>=16 docs): contiguous stream packing (0 <pad> tokens, enabling
+      fast causal SDPA without 4D padding masks).
+    - Small pools (<16 docs): boundary-preserving concatenation up to seq_len.
     """
     if not samples or seq_len < 8:
         return list(samples)
@@ -71,14 +73,42 @@ def pack_training_samples(
     order = list(range(len(samples)))
     rng.shuffle(order)
 
-    packed: list[tuple[list[int], torch.Tensor]] = []
-    cur_ids: list[int] = []
-    cur_tags: list[torch.Tensor] = []
-
     def _expand_tags(ids_len: int, t: torch.Tensor) -> torch.Tensor:
         if t.ndim == 2:
             return t[:ids_len]
         return t.unsqueeze(0).expand(ids_len, -1)
+
+    if len(samples) >= 16:
+        stream_ids: list[int] = []
+        stream_tags: list[torch.Tensor] = []
+        for idx in order:
+            ids, t_vec = samples[idx]
+            if len(ids) < 3:
+                continue
+            if len(ids) > seq_len:
+                ids = ids[:seq_len]
+            stream_ids.extend(ids)
+            stream_tags.append(_expand_tags(len(ids), t_vec))
+
+        if not stream_ids:
+            return list(samples)
+
+        all_tags = torch.cat(stream_tags, dim=0)
+        packed_stream: list[tuple[list[int], torch.Tensor]] = []
+        n_full = len(stream_ids) // seq_len
+        for i in range(n_full):
+            s = i * seq_len
+            e = s + seq_len
+            packed_stream.append((stream_ids[s:e], all_tags[s:e].clone()))
+
+        rem = len(stream_ids) - n_full * seq_len
+        if not packed_stream and rem >= 3:
+            packed_stream.append((stream_ids, all_tags))
+        return packed_stream if packed_stream else list(samples)
+
+    packed: list[tuple[list[int], torch.Tensor]] = []
+    cur_ids: list[int] = []
+    cur_tags: list[torch.Tensor] = []
 
     for idx in order:
         ids, t_vec = samples[idx]

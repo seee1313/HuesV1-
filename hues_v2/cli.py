@@ -37,7 +37,11 @@ def _configure_threads(threads: int = 0) -> None:
     if threads and threads > 0:
         torch.set_num_threads(threads)
     else:
-        torch.set_num_threads(min(8, os.cpu_count() or 6))
+        torch.set_num_threads(min(4, max(1, os.cpu_count() or 4)))
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
 
 
 def cmd_budget(preset: str) -> None:
@@ -513,6 +517,105 @@ def cmd_arena(args: argparse.Namespace) -> None:
             print(f"Saved JSON report -> {out_p}", flush=True)
 
 
+def cmd_autotune(args: argparse.Namespace) -> None:
+    cfg = _get_preset(args.preset)
+    dev = resolve_device(args.device)
+    n_cpu = os.cpu_count() or 4
+
+    print(f"=== HuesV2 Speed Autotune (preset={args.preset}, device={dev}, cpu_count={n_cpu}) ===", flush=True)
+    if dev.type == "cuda":
+        print(f"CUDA device: {torch.cuda.get_device_name(dev)}", flush=True)
+    else:
+        gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        if gov_path.exists():
+            gov = gov_path.read_text(encoding="utf-8", errors="ignore").strip()
+            print(f"Linux CPU scaling_governor: {gov}", flush=True)
+            if gov == "powersave":
+                print(
+                    "[tip] CPU governor is 'powersave' — laptop may throttle clock speeds & stay cool.\n"
+                    "      Plug in AC charger and consider: powerprofilesctl set performance",
+                    flush=True,
+                )
+
+    model = HuesV2Model(cfg)
+    dummy_samples = [
+        ([7] * args.seq_len, torch.zeros(cfg.num_tags))
+        for _ in range(max(16, args.max_batch * 2))
+    ]
+
+    if dev.type == "cpu":
+        raw_threads = [1, 2, 4, 6, 8]
+        thread_cands = [t for t in raw_threads if t <= max(2, n_cpu)]
+        if args.quick:
+            thread_cands = [min(2, max(1, n_cpu))]
+    else:
+        thread_cands = [0]
+
+    batch_cands = [4] if args.quick else ([4, 8] if args.max_batch >= 8 else [args.max_batch])
+    if args.max_batch not in batch_cands:
+        batch_cands.append(args.max_batch)
+
+    results: list[tuple[float, int, int, float]] = []
+    # Quick warmup so first-run allocation overhead doesn't skew first candidate
+    if thread_cands[0] > 0:
+        torch.set_num_threads(thread_cands[0])
+    HuesV2Trainer(
+        model,
+        TrainConfig(
+            max_steps=1,
+            batch_size=min(batch_cands),
+            seq_len=args.seq_len,
+            lr=1e-3,
+            device=args.device,
+            pack_sequences=False,
+            mtp_every=3,
+            stem_loops=2,
+            val_fraction=0.0,
+            eval_interval=0,
+            save_interval=0,
+            log_interval=100,
+        ),
+        pad_id=0,
+    ).train(dummy_samples)
+
+    steps = max(2, args.steps)
+    for n_th in thread_cands:
+        if n_th > 0:
+            torch.set_num_threads(n_th)
+        for bs in sorted(set(batch_cands)):
+            tcfg = TrainConfig(
+                max_steps=steps,
+                batch_size=bs,
+                seq_len=args.seq_len,
+                lr=1e-3,
+                device=args.device,
+                pack_sequences=False,
+                mtp_every=3,
+                stem_loops=2,
+                val_fraction=0.0,
+                eval_interval=0,
+                save_interval=0,
+                log_interval=1000,
+            )
+            s = HuesV2Trainer(model, tcfg, pad_id=0).train(dummy_samples)
+            tps = float(s["tokens_per_sec"])
+            ms = (float(s["elapsed_sec"]) / max(1, steps)) * 1000.0
+            results.append((tps, n_th, bs, ms))
+            print(
+                f"  threads={n_th or 'auto':>2}  batch={bs:>2}  seq={args.seq_len} -> "
+                f"{tps:7.1f} tok/s ({ms:6.1f} ms/step)",
+                flush=True,
+            )
+
+    best_tps, best_th, best_bs, best_ms = max(results, key=lambda x: x[0])
+    th_flag = f" --threads {best_th}" if best_th > 0 else ""
+    print(
+        f"\nBest throughput: {best_tps:.1f} tok/s ({best_ms:.1f} ms/step)\n"
+        f"Recommended flags: --fast --batch-size {best_bs} --seq-len {args.seq_len}{th_flag}",
+        flush=True,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="HuesV2 architecture CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -615,6 +718,14 @@ def main(argv: list[str] | None = None) -> None:
     p_arena.add_argument("--json-out", default=None)
     p_arena.add_argument("--seed", type=int, default=42)
 
+    p_tune = sub.add_parser("autotune", help="Benchmark threads & batch size on this machine to maximize tok/s")
+    p_tune.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
+    p_tune.add_argument("--seq-len", type=int, default=256)
+    p_tune.add_argument("--max-batch", type=int, default=8)
+    p_tune.add_argument("--steps", type=int, default=3)
+    p_tune.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p_tune.add_argument("--quick", action="store_true")
+
     p_chat = sub.add_parser("chat", help="Launch interactive HuesV2 chat with sleep consolidation")
     p_chat.add_argument("--preset", choices=["tiny", "small", "500m"], default="small")
     p_chat.add_argument("--ckpt", default="hues_v2.pt")
@@ -642,6 +753,8 @@ def main(argv: list[str] | None = None) -> None:
         cmd_bench(args)
     elif args.command == "arena":
         cmd_arena(args)
+    elif args.command == "autotune":
+        cmd_autotune(args)
     elif args.command == "chat":
         run_interactive_chat(
             preset=args.preset,
