@@ -9,6 +9,7 @@ from .data_huesos import collect_huesos_corpus
 from .model import HuesV2Model
 from .sleep import EpisodeArchive, SleepConsolidator, SleepReport
 from .tokenizer import ByteBPETokenizer
+from .trainer import resolve_device
 
 
 class HuesV2ChatSession:
@@ -30,6 +31,7 @@ class HuesV2ChatSession:
         speculative: bool = True,
     ) -> None:
         self.model = model
+        self.device = next(model.parameters()).device
         self.tokenizer = tokenizer
         self.checkpoint_path = Path(checkpoint_path)
         self.tokenizer_path = Path(tokenizer_path)
@@ -68,7 +70,7 @@ class HuesV2ChatSession:
 
     def inspect_tags(self, text: str) -> dict:
         ids = self.tokenizer.encode(text, add_bos=True)
-        x = torch.tensor([ids], dtype=torch.long)
+        x = torch.tensor([ids], dtype=torch.long, device=self.device)
         analysis = self.model.analyze_prompt(x)
         memories = self.archive.retrieve_similar(
             analysis["assoc_query"][0], top_k=3, tok_sig=self.tok_sig
@@ -146,7 +148,9 @@ class HuesV2ChatSession:
     def reply(self, user_text: str) -> dict:
         t0 = time.perf_counter()
         user_ids = self.tokenizer.encode(f"<user> {user_text}", add_bos=True)
-        analysis = self.model.analyze_prompt(torch.tensor([user_ids], dtype=torch.long))
+        analysis = self.model.analyze_prompt(
+            torch.tensor([user_ids], dtype=torch.long, device=self.device)
+        )
         recalled = [
             (sim, txt)
             for sim, txt in self.archive.retrieve_similar(
@@ -162,7 +166,7 @@ class HuesV2ChatSession:
 
         prompt_text = f"{ctx_str}<user> {user_text.strip()} <assistant>"
         prompt_ids = self.tokenizer.encode(prompt_text, add_bos=True)
-        prompt_t = torch.tensor([prompt_ids], dtype=torch.long)
+        prompt_t = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
 
         out_ids, new_titans, info = self.model.generate(
             prompt_t,
@@ -226,7 +230,10 @@ def run_interactive_chat(
     repetition_penalty: float = 1.08,
     frequency_penalty: float = 0.0,
     no_repeat_ngram_size: int = 3,
+    max_new_tokens: int = 128,
+    device: str = "auto",
 ) -> None:
+    dev = resolve_device(device)
     ckpt = Path(ckpt_path) if ckpt_path else Path("hues_v2.pt")
     tok_p = Path(tok_path) if tok_path else Path("hues_v2_tokenizer.json")
 
@@ -236,8 +243,8 @@ def run_interactive_chat(
         tokenizer = ByteBPETokenizer()
 
     if ckpt.exists():
-        model, meta = HuesV2Model.load_checkpoint(ckpt)
-        print(f"Loaded checkpoint {ckpt} (meta={meta})")
+        model, meta = HuesV2Model.load_checkpoint(ckpt, map_location=dev)
+        print(f"Loaded checkpoint {ckpt} on {dev} (meta={meta})")
     else:
         if preset == "500m":
             cfg = HuesV2Config.prototype_500m()
@@ -245,8 +252,8 @@ def run_interactive_chat(
             cfg = HuesV2Config.tiny_debug()
         else:
             cfg = HuesV2Config.small_30m()
-        model = HuesV2Model(cfg)
-        print(f"Initialized fresh HuesV2 ({preset}: {model.parameter_report()['total']:,} params)")
+        model = HuesV2Model(cfg).to(dev)
+        print(f"Initialized fresh HuesV2 ({preset} on {dev}: {model.parameter_report()['total']:,} params)")
 
     session = HuesV2ChatSession(
         model=model,
@@ -258,6 +265,7 @@ def run_interactive_chat(
         repetition_penalty=repetition_penalty,
         frequency_penalty=frequency_penalty,
         no_repeat_ngram_size=no_repeat_ngram_size,
+        max_new_tokens=max_new_tokens,
     )
 
     print("=" * 72)

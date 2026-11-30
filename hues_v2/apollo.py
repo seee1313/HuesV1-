@@ -130,7 +130,8 @@ class ApolloOptimizer(Optimizer):
                     vals = g_sp.values()
                     g_act = vals if vals.dtype == torch.float32 else vals.float()
 
-                    if len(state) == 0:
+                    if "row_sq" not in state:
+                        state.clear()
                         state["step"] = 0
                         state["row_sq"] = torch.zeros(
                             (p.shape[0], 1), device=p.device, dtype=torch.float32
@@ -158,13 +159,17 @@ class ApolloOptimizer(Optimizer):
                     and max(p.shape) > rank_cfg
                 )
 
-                if len(state) == 0:
-                    state["step"] = 0
-                    if is_sparse_table:
+                if is_sparse_table:
+                    if "row_sq" not in state:
+                        state.clear()
+                        state["step"] = 0
                         state["row_sq"] = torch.zeros(
                             (p.shape[0], 1), device=p.device, dtype=torch.float32
                         )
-                    elif use_apollo:
+                elif use_apollo:
+                    if "inner_dim" not in state or state.get("eff_rank") != min(rank_cfg, min(p.shape)):
+                        state.clear()
+                        state["step"] = 0
                         m, n = p.shape
                         eff_rank = min(rank_cfg, min(m, n))
                         # Project along the smaller axis to keep subspace state minimal
@@ -182,7 +187,10 @@ class ApolloOptimizer(Optimizer):
                         )
                         state["inner_dim"] = inner_dim
                         state["proj"] = None
-                    else:
+                else:
+                    if "exp_avg" not in state or "inner_dim" in state:
+                        state.clear()
+                        state["step"] = 0
                         state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                         state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
 

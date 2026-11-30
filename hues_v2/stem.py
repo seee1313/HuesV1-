@@ -113,14 +113,36 @@ class HuesV2Brainstem(nn.Module):
         key_padding_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list | None]:
         next_kvs = [] if use_cache else None
+        can_ckpt = (
+            self.cfg.use_grad_checkpoint
+            and self.training
+            and not use_cache
+            and torch.is_grad_enabled()
+        )
         for i, block in enumerate(blocks):
             pkv = past_kvs[i] if past_kvs is not None else None
-            x, nkv = block(
-                x,
-                past_kv=pkv,
-                use_cache=use_cache,
-                key_padding_mask=key_padding_mask,
-            )
+            if can_ckpt:
+                def _run_blk(
+                    h_in: torch.Tensor,
+                    _blk: OuroTransformerBlock = block,
+                ) -> torch.Tensor:
+                    h_out, _ = _blk(
+                        h_in,
+                        past_kv=None,
+                        use_cache=False,
+                        key_padding_mask=key_padding_mask,
+                    )
+                    return h_out
+
+                x = torch.utils.checkpoint.checkpoint(_run_blk, x, use_reentrant=False)
+                nkv = None
+            else:
+                x, nkv = block(
+                    x,
+                    past_kv=pkv,
+                    use_cache=use_cache,
+                    key_padding_mask=key_padding_mask,
+                )
             if use_cache and next_kvs is not None:
                 next_kvs.append(nkv)
         return x, next_kvs
