@@ -683,6 +683,9 @@ class HuesV2ModelTests(unittest.TestCase):
             packed = pack_training_samples(samples, seq_len=64, seed=7)
             self.assertLessEqual(len(packed), len(samples))
             self.assertTrue(any(t.ndim == 2 for _, t in packed))
+            if len(samples) >= 16:
+                self.assertTrue(all(len(ids) == 64 for ids, _ in packed))
+                self.assertTrue(all(tok.pad_id not in ids for ids, _ in packed))
 
             model = HuesV2Model(cfg)
             tcfg = TrainConfig(
@@ -785,6 +788,7 @@ class HuesV2ModelTests(unittest.TestCase):
                 ]
             )
             self.assertTrue(bench_rep.exists())
+            cli_main(["autotune", "--preset", "tiny", "--seq-len", "32", "--steps", "2", "--quick"])
 
     def test_fetch_wikipedia_ru_requests_exintro_and_exlimit(self):
         import json

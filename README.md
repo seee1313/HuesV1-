@@ -83,6 +83,9 @@ python -m hues_v2 bench --ckpt hues_v2_small.pt --baseline baseline_small.pt --t
 # 4. Спарринг-арена: обучение HuesV2 vs актив-матчевого BaselineGPT с одинаковым бюджетом и сравнение
 python -m hues_v2 arena balanced_dataset.jsonl --preset small --tok hues_v2_tokenizer.json --steps 500 --batch-size 4 --fast --threads 6 --out-dir arena_runs --json-out arena_report.json
 
+# 5. Подбор оптимальных --threads и --batch-size для вашего CPU/GPU
+python -m hues_v2 autotune --preset small
+
 python -m hues_v2 chat --preset small --ckpt hues_v2_small.pt --tok hues_v2_tokenizer.json
 ```
 
