@@ -24,6 +24,7 @@ from .datasets import (
 )
 from .engram import EngramMemory
 from .model import HuesV2Model
+from .moe import ROUTING_MODES, ROUTING_THRESHOLD, ROUTING_TOPK
 from .sleep import EpisodeArchive, SleepConsolidator, SleepReport
 from .stem import HuesV2Brainstem, StemOutput
 from .tags import CORE_TAGS, format_top_tags, infer_tags_from_text, tags_to_multihot
@@ -57,6 +58,9 @@ __all__ = [
     "HuesV2CortexLayer",
     "HuesV2Model",
     "HuesV2Trainer",
+    "ROUTING_MODES",
+    "ROUTING_THRESHOLD",
+    "ROUTING_TOPK",
     "SleepConsolidator",
     "SleepReport",
     "StemOutput",
