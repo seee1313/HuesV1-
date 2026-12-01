@@ -407,6 +407,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         save_interval=args.save_interval,
         log_interval=args.log_interval,
         save_optimizer=bool(args.save_opt),
+        val_fraction=float(getattr(args, "val_fraction", 0.1)),
     )
     trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
 
@@ -818,6 +819,12 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--fast", action="store_true", help="Enable fast preset (--pack --cache-tok --mtp-every 3 --stem-loops 2)")
     p_train.add_argument("--baseline", action="store_true", help="Train dense BaselineGPT instead of HuesV2")
     p_train.add_argument("--baseline-match", choices=["active", "total"], default="active")
+    p_train.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.1,
+        help="Fraction of chunks held out for validation (0 disables eval entirely)",
+    )
     p_train.add_argument("--eval-interval", type=int, default=25)
     p_train.add_argument("--save-interval", type=int, default=50)
     p_train.add_argument("--log-interval", type=int, default=5)
