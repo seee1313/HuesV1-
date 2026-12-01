@@ -9,3 +9,6 @@ venv/
 *.jsonl
 *.mmap
 
+
+# Local tokenizer / dataset artefacts produced by prepare-dataset
+hues_v2_tokenizer.json

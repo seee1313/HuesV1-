@@ -1087,5 +1087,198 @@ class HuesV2ModelTests(unittest.TestCase):
             self.assertGreater(moved, 0.0)
 
 
+    def test_v21_topk_path_is_bit_identical_to_archive(self):
+        """HuesV2.1 must not disturb HuesV2.0: same weights -> same output, bit for bit."""
+        from hues_v2.archive.moe_topk import DeepSeekMoELayer as Archived
+        from hues_v2.moe import DeepSeekMoELayer as Current
+
+        torch.manual_seed(0)
+        common = dict(
+            d_model=48, shared_d_ff=64, n_experts=6, expert_d_ff=32, num_tags=16, top_k=2
+        )
+        old, new = Archived(**common), Current(**common)
+        new.load_state_dict(old.state_dict(), strict=False)
+        x = torch.randn(2, 7, 48)
+        tags = torch.rand(2, 7, 16)
+        torch.manual_seed(1)
+        o_old, c_old, e_old = old(x, tag_prior=tags)
+        torch.manual_seed(1)
+        o_new, c_new, e_new = new(x, tag_prior=tags)
+        self.assertTrue(torch.equal(o_old, o_new))
+        self.assertTrue(torch.equal(c_old, c_new))
+        self.assertEqual(float(e_old), float(e_new))
+
+    def test_v21_threshold_routing_semantics(self):
+        """Variable expert count, per-token decision, and calibration to the requested rate."""
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD
+
+        for target in (1.2, 1.5):
+            torch.manual_seed(0)
+            moe = DeepSeekMoELayer(
+                d_model=48,
+                shared_d_ff=64,
+                n_experts=6,
+                expert_d_ff=32,
+                num_tags=16,
+                routing=ROUTING_THRESHOLD,
+                target_experts_per_token=target,
+                gate_k_max=4,
+                gate_bias_lr=0.3,
+            )
+            x = torch.randn(4, 16, 48)
+            tags = torch.rand(4, 16, 16)
+            out, counts, _ = moe(x, tag_prior=tags)
+            self.assertEqual(tuple(out.shape), (4, 16, 48))
+            # Calibrated on the first batch: within 15% of the requested average.
+            ept = float(moe.last_experts_per_token)
+            self.assertLess(abs(ept - target), 0.15 * target, f"{ept} vs {target}")
+            self.assertLessEqual(ept, float(moe.gate_k_max))
+            self.assertLessEqual(float(moe.last_token_coverage), 1.0)
+
+            # The verdict is per token: the same rows routed alone must give the same output,
+            # otherwise prefill and single-token decode would disagree.
+            rows = torch.cat(
+                [moe(x[i : i + 1], tag_prior=tags[i : i + 1])[0] for i in range(4)], dim=0
+            )
+            self.assertTrue(torch.allclose(out, rows, atol=1e-6))
+
+            # Gradients must reach the router, the tag projection and the experts.
+            out.sum().backward()
+            self.assertGreater(float(moe.router.weight.grad.abs().sum()), 0.0)
+            self.assertGreater(float(moe.tag_prior_proj.weight.grad.abs().sum()), 0.0)
+            self.assertGreater(
+                sum(
+                    float(p.grad.abs().sum())
+                    for p in moe.experts.parameters()
+                    if p.grad is not None
+                ),
+                0.0,
+            )
+
+    def test_v21_controller_rebalances_starved_experts(self):
+        """A deliberately lopsided router must be pulled back by `b_e` alone."""
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD, sigmoid_b_for_rate
+
+        torch.manual_seed(0)
+        moe = DeepSeekMoELayer(
+            d_model=48,
+            shared_d_ff=64,
+            n_experts=6,
+            expert_d_ff=32,
+            num_tags=16,
+            routing=ROUTING_THRESHOLD,
+            target_experts_per_token=1.5,
+            gate_k_max=4,
+            gate_bias_lr=0.3,
+        )
+        x = torch.randn(2, 24, 48)
+        tags = torch.rand(2, 24, 16)
+        with torch.no_grad():
+            moe.router.weight[0] *= 6.0  # expert 0 dominates
+            moe.router.weight[4] *= 0.0  # experts 4 and 5 starve
+            moe.router.weight[5] *= 0.0
+            before = moe.expert_gate_b.clone()
+            for _ in range(120):
+                _, counts, _ = moe(x, tag_prior=tags)
+                moe.update_load_balance_bias(counts, tokens=x.shape[0] * x.shape[1])
+        rates = moe.expert_admit_rate_ema
+        cv = float(rates.std() / rates.mean())
+        self.assertLess(cv, 0.25, f"controller failed to rebalance: {rates.tolist()}")
+        self.assertFalse(torch.equal(before, moe.expert_gate_b))
+        # The starvation must push those thresholds DOWN (easier admission), never up.
+        self.assertLess(float(moe.expert_gate_b[4]), float(before[4]))
+        # Clamp guards: never outside the admissible band.
+        lo, hi = sigmoid_b_for_rate(1.0 - 1e-3), sigmoid_b_for_rate(1e-3)
+        self.assertTrue(bool((moe.expert_gate_b <= hi + 1e-6).all()))
+        self.assertTrue(bool((moe.expert_gate_b >= lo - 1e-6).all()))
+
+    def test_v21_training_config_roundtrip_and_old_checkpoint_load(self):
+        """An HuesV2.0 checkpoint must load into HuesV2.1 code, routed as top-k."""
+        import tempfile
+
+        from hues_v2 import HuesV2Config, HuesV2Model
+
+        cfg = HuesV2Config.tiny_debug()
+        torch.manual_seed(0)
+        model = HuesV2Model(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "old.pt")
+            model.save_checkpoint(path, extra_meta={"train_step": 7})
+            # Simulate a pre-2.1 checkpoint: it cannot contain the new router buffers.
+            from hues_v2.moe import NEW_ROUTER_BUFFERS
+
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            for key in list(payload["model_state"]):
+                if key.endswith(NEW_ROUTER_BUFFERS):
+                    del payload["model_state"][key]
+            payload["config"].pop("moe_routing", None)
+            torch.save(payload, path)
+
+            loaded, meta = HuesV2Model.load_checkpoint(path)
+            self.assertEqual(meta["train_step"], 7)
+            self.assertEqual(loaded.cfg.moe_routing, "topk_softmax")
+            self.assertEqual(len(loaded.cortex.layers[0].moe.expert_gate_b), cfg.cortex_n_experts)
+
+            # ... but a genuinely corrupt checkpoint must still be rejected.
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            victim = next(
+                k for k in payload["model_state"] if not k.endswith(NEW_ROUTER_BUFFERS)
+            )
+            payload["model_state"].pop(victim)
+            torch.save(payload, path)
+            with self.assertRaises(RuntimeError):
+                HuesV2Model.load_checkpoint(path)
+
+    def test_v21_end_to_end_training_smoke(self):
+        """Threshold routing must train through the real CLI and report router health."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "corpus.txt"
+            corpus.write_text("fn main() { let x = 1; }\n#rust borrow checker\n" * 80)
+            out = Path(tmp) / "m.pt"
+            from hues_v2.cli import main as cli_main
+
+            cli_main(
+                [
+                    "train",
+                    str(corpus),
+                    "--preset",
+                    "tiny",
+                    "--out",
+                    str(out),
+                    "--seq-len",
+                    "48",
+                    "--steps",
+                    "4",
+                    "--device",
+                    "cpu",
+                    "--amp",
+                    "none",
+                    "--threads",
+                    "2",
+                    "--val-fraction",
+                    "0",
+                    "--eval-interval",
+                    "0",
+                    "--save-interval",
+                    "99",
+                    "--routing",
+                    "sigmoid_threshold",
+                    "--experts-per-token",
+                    "1.5",
+                    "--gate-warmup-steps",
+                    "2",
+                ]
+            )
+            self.assertTrue(out.exists())
+            # The checkpoint keeps the routing mode, so chat/bench reload the same router.
+            from hues_v2 import HuesV2Model
+
+            reloaded, _ = HuesV2Model.load_checkpoint(str(out))
+            self.assertEqual(reloaded.cfg.moe_routing, "sigmoid_threshold")
+            self.assertAlmostEqual(reloaded.cfg.moe_target_experts, 1.5)
+
+
 if __name__ == "__main__":
     unittest.main()

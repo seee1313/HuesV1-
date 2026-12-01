@@ -312,6 +312,10 @@ def cmd_train(args: argparse.Namespace) -> None:
     _configure_threads(args.threads)
     cfg = _get_preset(args.preset)
     cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+    cfg.moe_routing = args.routing
+    cfg.moe_target_experts = float(args.experts_per_token)
+    cfg.moe_gate_k_max = int(args.gate_k_max)
+    cfg.moe_gate_bias_lr = float(args.gate_bias_lr)
     if getattr(args, "loss_chunk", -1) is not None and args.loss_chunk >= 0:
         cfg.loss_chunk_tokens = int(args.loss_chunk)
     if args.no_engram_sparse:
@@ -408,6 +412,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         log_interval=args.log_interval,
         save_optimizer=bool(args.save_opt),
         val_fraction=float(getattr(args, "val_fraction", 0.1)),
+        gate_warmup_steps=int(getattr(args, "gate_warmup_steps", 0)),
     )
     trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
 
@@ -427,6 +432,12 @@ def cmd_train(args: argparse.Namespace) -> None:
             f"[step {rec['step']:>4}] loss={rec['loss']:.3f} "
             f"cortex={rec['cortex_loss']:.3f} ent={rec['router_entropy']:.3f}"
         )
+        if "experts_per_token" in rec:
+            msg += (
+                f" ept={rec['experts_per_token']:.2f}"
+                f" cover={rec['token_coverage']:.2f}"
+                f" cv={rec['load_cv']:.2f}"
+            )
         if "val_ppl" in rec:
             msg += f" | val_loss={rec['val_loss']:.3f} val_ppl={rec['val_ppl']:.2f}"
         print(msg, flush=True)
@@ -814,6 +825,26 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--mtp-every", type=int, default=None, help="Run MTP head every N steps")
     p_train.add_argument("--stem-loops", type=int, default=None, help="Override Stem loops during train")
     p_train.add_argument("--grad-checkpoint", action="store_true")
+    p_train.add_argument(
+        "--routing",
+        choices=["topk_softmax", "sigmoid_threshold"],
+        default="topk_softmax",
+        help="MoE routing: 'topk_softmax' = HuesV2.0 (fixed k experts, default), "
+        "'sigmoid_threshold' = HuesV2.1 per-expert gate (variable experts per token)",
+    )
+    p_train.add_argument(
+        "--experts-per-token",
+        type=float,
+        default=1.5,
+        help="HuesV2.1 only: target average number of active experts per token "
+        "(calibrates the initial thresholds and the controller target)",
+    )
+    p_train.add_argument(
+        "--gate-k-max",
+        type=int,
+        default=4,
+        help="HuesV2.1 only: hard ceiling of experts per token (bounds pathological rows)",
+    )
     p_train.add_argument("--no-engram-sparse", action="store_true", help="Use dense gradients for Engram tables")
     p_train.add_argument("--compile", action="store_true")
     p_train.add_argument("--fast", action="store_true", help="Enable fast preset (--pack --cache-tok --mtp-every 3 --stem-loops 2)")
@@ -824,6 +855,18 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         default=0.1,
         help="Fraction of chunks held out for validation (0 disables eval entirely)",
+    )
+    p_train.add_argument(
+        "--gate-bias-lr",
+        type=float,
+        default=0.3,
+        help="HuesV2.1 only: threshold controller gain (logit units per step, on the smoothed rate)",
+    )
+    p_train.add_argument(
+        "--gate-warmup-steps",
+        type=int,
+        default=50,
+        help="HuesV2.1 only: re-fit the expert thresholds on every batch for this many steps",
     )
     p_train.add_argument("--eval-interval", type=int, default=25)
     p_train.add_argument("--save-interval", type=int, default=50)

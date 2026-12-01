@@ -40,6 +40,28 @@ class HuesV2Config:
     moe_bias_lr: float = 1e-3
     tag_prior_scale: float = 0.5
 
+    # HuesV2.1 routing. "topk_softmax" = HuesV2.0 (fixed k experts per token, bit-for-bit
+    # compatible with pre-2.1 checkpoints). "sigmoid_threshold" = HuesV2.1 "фейсконтроль":
+    # every expert admits a token on its own sigmoid against its own threshold b_e, so the
+    # number of active experts per token follows the data.
+    moe_routing: str = "topk_softmax"
+    # Average number of experts that should execute per token in threshold mode. Only used
+    # to calibrate the initial thresholds (`b_e = -logit(target / n_experts)`) and for the
+    # FLOPs report; afterwards the per-expert controller owns `b_e`.
+    moe_target_experts: float = 1.5
+    # Hard ceiling per token in threshold mode: bounds pathological rows only.
+    moe_gate_k_max: int = 4
+    # The controller never lets an expert fall below this admission rate (anti-death) or
+    # above `1 - 1e-3`.
+    moe_min_admit_rate: float = 0.02
+    # Controller gain for the threshold router (`b_e += gain * (load_e - target)`), in logit
+    # units per optimizer step, applied to the smoothed admission rate. Measured on
+    # `bench_routing --preset small`: 1e-3 (DeepSeek's value, tuned for million-token batches)
+    # cannot track a router that is specialising - the model runs at 2-3x the requested expert
+    # count; 0.3 tracks it (1.42 measured vs 1.5 requested); >=0.5 over-corrects. Separate
+    # from `moe_bias_lr` so the top-k default stays bit-for-bit what HuesV2.0 shipped.
+    moe_gate_bias_lr: float = 0.3
+
     # Conditional Memory (Engram)
     engram_layers: tuple[int, ...] = (2, 7)
     engram_slots: int = 98304
@@ -84,6 +106,14 @@ class HuesV2Config:
             raise ValueError("cortex_heads must be divisible by cortex_kv_heads")
         if self.cortex_top_k < 1 or self.cortex_top_k > self.cortex_n_experts:
             raise ValueError("cortex_top_k must satisfy 1 <= top_k <= cortex_n_experts")
+        if self.moe_routing not in ("topk_softmax", "sigmoid_threshold"):
+            raise ValueError(
+                "moe_routing must be 'topk_softmax' (HuesV2.0) or 'sigmoid_threshold' (2.1)"
+            )
+        if not 1.0 <= self.moe_target_experts <= float(self.cortex_n_experts):
+            raise ValueError("moe_target_experts must be within [1, cortex_n_experts]")
+        if not 1 <= self.moe_gate_k_max <= self.cortex_n_experts:
+            raise ValueError("moe_gate_k_max must be within [1, cortex_n_experts]")
         if self.stem_max_loops < 1:
             raise ValueError("stem_max_loops must be >= 1")
         for idx in self.engram_layers:

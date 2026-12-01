@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from .config import HuesV2Config
 from .cortex import CortexOutput, HuesV2Cortex, apply_decoding_penalties
+from .moe import NEW_ROUTER_BUFFERS, active_experts_per_token
 from .stem import HuesV2Brainstem, StemOutput
 from .tags import CORE_TAGS, format_top_tags
 from .titans import TitansState
@@ -591,7 +592,7 @@ class HuesV2Model(nn.Module):
                 + sum(p.numel() for p in layer.moe.tag_prior_proj.parameters())
             )
             moe_routed_params += layer_routed
-            k = min(layer.moe.top_k, len(layer.moe.experts))
+            k = min(active_experts_per_token(layer.moe), len(layer.moe.experts))
             if len(layer.moe.experts) > 0:
                 per_exp = sum(p.numel() for p in layer.moe.experts[0].parameters())
                 moe_active_routed += (
@@ -732,5 +733,22 @@ class HuesV2Model(nn.Module):
             if layer.engram is not None and int(ov_slots) > 0:
                 layer.engram.expand_capacity(int(ov_slots))
 
-        model.load_state_dict(payload["model_state"], strict=True)
+        state = payload["model_state"]
+        # HuesV2.1 added router buffers that HuesV2.0 checkpoints cannot contain. They are
+        # pure bookkeeping (calibrated threshold + diagnostics) and are initialised from the
+        # config, so their absence is not an error. Every OTHER missing or unexpected key is
+        # still a hard failure - a silently half-loaded 500M checkpoint is much worse than a
+        # crash. This keeps old `hues_500m.pt` usable without weakening the loader.
+        mine = model.state_dict()
+        missing = [k for k in mine if k not in state]
+        unexpected = [k for k in state if k not in mine]
+        bad_missing = [k for k in missing if not k.endswith(NEW_ROUTER_BUFFERS)]
+        if bad_missing or unexpected:
+            raise RuntimeError(
+                "checkpoint does not match the model: "
+                f"missing={bad_missing[:5]} unexpected={unexpected[:5]}"
+            )
+        model.load_state_dict(state, strict=False)
+        if missing:
+            print(f"[ckpt] {len(missing)} new router buffer(s) initialised from config")
         return model, payload.get("extra_meta", {})

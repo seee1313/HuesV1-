@@ -47,6 +47,11 @@ class TrainConfig:
     save_interval: int = 50
     log_interval: int = 5
     val_fraction: float = 0.1
+    # HuesV2.1 threshold router: number of steps during which `b_e` is re-fitted on each
+    # batch instead of being moved by the controller. A fresh router's admission rate varies
+    # by ~2x between batches, so this is what keeps the first thousands of tokens at the
+    # requested expert count; afterwards the controller holds it.
+    gate_warmup_steps: int = 50
     save_optimizer: bool = False
     # Split each micro-batch into sub-batches for forward/backward and accumulate the
     # gradients (an "empty_cache-friendly" micro-batch). Gives the same math with a
@@ -333,6 +338,25 @@ class HuesV2Trainer:
         progress = min(1.0, max(0.0, progress))
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.cfg.min_lr_ratio + (1.0 - self.cfg.min_lr_ratio) * cosine
+
+    @torch.no_grad()
+    def _routing_stats(self) -> dict[str, float]:
+        """HuesV2.1 router health, reported in every log line in threshold mode.
+
+        `ept` = experts actually executed per token (the compute we really spend; the target
+        is `--experts-per-token`). `cover` = fraction of tokens that at least one expert
+        admitted; below 1.0 those tokens fell back to their single best expert. `cv` =
+        coefficient of variation of the per-expert admission rates (0 = perfect balance).
+        All three come from buffers, so this costs no extra host sync in the step loop.
+        """
+        layers = self.base_model.cortex.layers
+        if not layers:
+            return {}
+        ept = sum(float(l.moe.last_experts_per_token) for l in layers) / len(layers)
+        cover = sum(float(l.moe.last_token_coverage) for l in layers) / len(layers)
+        rates = torch.stack([l.moe.expert_admit_rate_ema.detach() for l in layers])
+        cv = float((rates.std(dim=1) / rates.mean(dim=1).clamp(min=1e-6)).mean())
+        return {"experts_per_token": ept, "token_coverage": cover, "load_cv": cv}
 
     def _update_lr(self, step: int) -> float:
         mult = self._lr_multiplier(step)
@@ -622,7 +646,10 @@ class HuesV2Trainer:
                 do_mtp = (step % mtp_every == 0)
 
                 if self._is_hues_v2 and self._defer_moe_bias:
-                    self.base_model.cortex.begin_bias_window()
+                    warm = int(getattr(self.cfg, "gate_warmup_steps", 0) or 0)
+                    self.base_model.cortex.begin_bias_window(
+                        calibrate=warm > 0 and self.global_step < warm
+                    )
                 for _ in range(accum):
                     batch_items = [
                         train_data[rng.randrange(len(train_data))]
@@ -715,6 +742,10 @@ class HuesV2Trainer:
                     "cortex_loss": step_cortex,
                     "router_entropy": step_entropy,
                 }
+                if self._is_hues_v2 and self.base_model.cfg.moe_routing != "topk_softmax":
+                    rec.update(self._routing_stats())
+
+
 
                 time_limit_hit = (
                     self.cfg.max_seconds > 0
