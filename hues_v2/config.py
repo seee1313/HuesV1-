@@ -195,7 +195,9 @@ class HuesV2Config:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "HuesV2Config":
-        clean = dict(data)
+        # Tolerate configs written by an older build (extra/renamed fields) so that old
+        # checkpoints keep loading: only known dataclass fields are forwarded.
+        clean = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         if "engram_layers" in clean:
             clean["engram_layers"] = tuple(clean["engram_layers"])
         if "titans_layers" in clean:
