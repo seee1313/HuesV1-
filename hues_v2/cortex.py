@@ -14,7 +14,7 @@ from .titans import TitansLTM, TitansState
 
 @dataclass
 class CortexOutput:
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     hidden: torch.Tensor
     mtp_logits: list[torch.Tensor] | None = None
     kv_caches: list | None = None
@@ -22,6 +22,7 @@ class CortexOutput:
     titans_states: dict[int, TitansState] | None = None
     expert_loads: list[torch.Tensor] | None = None
     router_entropy: float = 0.0
+    router_entropy_t: torch.Tensor | None = None
 
 
 def apply_decoding_penalties(
@@ -152,7 +153,7 @@ class DeepSeekMoELayer(nn.Module):
         routed_out = torch.zeros_like(x_flat)
         if n_tokens == 0:
             counts = torch.zeros(self.n_experts, device=x.device, dtype=torch.float32)
-            return shared_out.view(bsz, seq_len, dim), counts, 0.0
+            return shared_out.view(bsz, seq_len, dim), counts, counts.new_zeros(())
 
         flat_e = top_idx.reshape(-1)
         flat_w = top_weights.reshape(-1)
@@ -162,15 +163,21 @@ class DeepSeekMoELayer(nn.Module):
         x_sorted = x_flat[tok_ord]
         w_sorted = flat_w[order].unsqueeze(-1).to(x_flat.dtype)
 
-        outs: list[torch.Tensor] = []
-        off = 0
-        for exp_id, cnt in enumerate(counts_int.tolist()):
-            if cnt > 0:
-                end = off + cnt
-                outs.append(self.experts[exp_id](x_sorted[off:end]) * w_sorted[off:end])
-                off = end
+        # One host round-trip per MoE layer (22 tiny ints) is unavoidable for the
+        # dynamic expert loop; keep everything else on-device: no per-group casts, one cat,
+        # and the router entropy stays a tensor so no extra sync is added.
+        counts_list = counts_int.tolist()
+        x_blocks = torch.split(x_sorted, counts_list)
+        w_blocks = torch.split(w_sorted, counts_list)
+        outs: list[torch.Tensor] = [
+            self.experts[exp_id](xb) * wb
+            for exp_id, (xb, wb) in enumerate(zip(x_blocks, w_blocks))
+            if xb.shape[0] > 0
+        ]
         if outs:
-            routed_out.index_add_(0, tok_ord, torch.cat(outs, dim=0).to(routed_out.dtype))
+            merged = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+            # Cast once: fp16 AMP previously produced a Half/Float index_add_ mismatch.
+            routed_out.index_add_(0, tok_ord, merged.to(routed_out.dtype))
 
         counts = counts_int.float()
         if update_balance_bias and n_tokens > 0:
@@ -178,15 +185,29 @@ class DeepSeekMoELayer(nn.Module):
 
         load_dist = counts / counts.sum().clamp(min=1.0)
         nz = load_dist[load_dist > 0]
-        entropy = float(-(nz * nz.log()).sum().item() / max(1e-6, math.log(self.n_experts)))
+        # Keep entropy on-device: calling .item() here forced a CUDA sync in every layer.
+        entropy = -(nz * nz.log()).sum() / max(1e-6, math.log(self.n_experts))
 
         out = (shared_out + routed_out).view(bsz, seq_len, dim)
         return out, counts, entropy
 
     @torch.no_grad()
-    def update_load_balance_bias(self, counts: torch.Tensor) -> None:
+    def update_load_balance_bias(
+        self, counts: torch.Tensor, grad_accum: int = 1, tokens: int = 0
+    ) -> None:
+        """
+        DeepSeek-V3 aux-loss-free balancing: move the router bias one `bias_lr` step toward
+        the target load.
+
+        `counts` must be summed over ALL micro-batches of the optimizer step and
+        `grad_accum` scaled so the per-step delta is identical whether the batch ran as one
+        pass or as several accumulated/micro-batched passes.
+        """
+        counts = counts.float()
         total = counts.sum().clamp(min=1.0)
         target = total / float(self.n_experts)
+        # `counts` is already summed over every micro-batch of this optimizer step, so the
+        # step is exactly one `bias_lr` move - no division by grad_accum.
         delta = torch.sign(target - counts) * self.bias_lr
         self.expert_bias.add_(delta)
         self.expert_bias.sub_(self.expert_bias.mean())
@@ -363,7 +384,7 @@ class HuesV2CortexLayer(nn.Module):
         moe_out, counts, entropy = self.moe(
             self.moe_norm(x),
             tag_prior=tag_prior,
-            update_balance_bias=update_moe_bias,
+            update_balance_bias=False,  # applied AFTER backward, once per optimizer step
             bias_override=bias_override,
         )
         x = x + moe_out
@@ -409,6 +430,8 @@ class HuesV2Cortex(nn.Module):
         self.mtp_hidden_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
         self.mtp_emb_norm = RMSNorm(cfg.d_cortex, eps=cfg.norm_eps)
         self.mtp_combine = nn.Linear(cfg.d_cortex * 2, cfg.d_cortex, bias=False)
+        # Per-layer routing counts collected until apply_pending_bias_update() runs.
+        self._pending_counts: list[torch.Tensor | None] | None = None
 
     def init_titans_states(self) -> dict[int, TitansState]:
         states: dict[int, TitansState] = {}
@@ -419,6 +442,62 @@ class HuesV2Cortex(nn.Module):
 
     def _project_logits(self, hidden: torch.Tensor, embed_weight: torch.Tensor) -> torch.Tensor:
         return F.linear(self.cortex_to_emb(self.out_norm(hidden)), embed_weight)
+
+    def project_logits_chunked(
+        self,
+        hidden: torch.Tensor,
+        embed_weight: torch.Tensor,
+        chunk_tokens: int = 512,
+    ) -> torch.Tensor:
+        """Project the final hidden state into logits in token chunks (lower peak activation)."""
+        bsz, seq_len, _ = hidden.shape
+        if chunk_tokens <= 0 or bsz * seq_len <= chunk_tokens:
+            return self._project_logits(hidden, embed_weight)
+        flat = hidden.reshape(bsz * seq_len, -1)
+        outs = [
+            self._project_logits(flat[i : i + chunk_tokens].unsqueeze(0), embed_weight)[0]
+            for i in range(0, flat.shape[0], chunk_tokens)
+        ]
+        return torch.cat(outs, dim=0).reshape(bsz, seq_len, -1)
+
+    def chunked_ce_loss(
+        self,
+        hidden: torch.Tensor,
+        targets: torch.Tensor,
+        embed_weight: torch.Tensor,
+        pad_id: int = 0,
+        chunk_tokens: int = 512,
+        ignore_prefix: int = 0,
+    ) -> torch.Tensor:
+        """
+        Token-mean cross entropy computed chunk-by-chunk straight from hidden states.
+
+        The [B*T, vocab] logits tensor is NEVER materialized in full: with vocab=32768 and
+        B*T=4096 the float32 logits + their backward buffer alone are ~1 GB, which is what
+        capped Colab batch size at 1-2. Here only `chunk_tokens x vocab` exists at a time.
+        `ignore_prefix` shifts targets by k (used by the MTP heads).
+        """
+        bsz, seq_len, d_model = hidden.shape
+        keep = seq_len - int(ignore_prefix)
+        if keep <= 0:
+            return hidden.new_zeros(())
+        # Slice per row (never across the batch boundary) then flatten, exactly matching
+        # `logits[:, :-k]` vs `targets[:, k:]`.
+        flat_h = hidden[:, :keep].reshape(bsz * keep, d_model)
+        flat_t = targets[:, ignore_prefix:].reshape(bsz * keep)
+        n_tok = flat_h.shape[0]
+        step = max(1, min(int(chunk_tokens), n_tok))
+        sum_loss = flat_h.new_zeros(())
+        n_valid = 0
+        for i in range(0, n_tok, step):
+            h_chunk = flat_h[i : i + step]
+            t_chunk = flat_t[i : i + step]
+            logits = F.linear(self.cortex_to_emb(self.out_norm(h_chunk)), embed_weight)
+            n_valid += int((t_chunk != pad_id).sum().item())
+            sum_loss = sum_loss + F.cross_entropy(
+                logits.float(), t_chunk, ignore_index=pad_id, reduction="sum"
+            )
+        return sum_loss / max(1, n_valid)
 
     def forward(
         self,
@@ -437,6 +516,8 @@ class HuesV2Cortex(nn.Module):
         update_titans: bool = False,
         update_moe_bias: bool = False,
         grad_checkpoint: bool = False,
+        return_logits: bool = True,
+        grad_accum: int = 1,
     ) -> CortexOutput:
         x = self.in_proj(token_embeds)
         if bridge is not None:
@@ -447,7 +528,14 @@ class HuesV2Cortex(nn.Module):
         next_engram_convs = [] if use_cache else None
         next_titans: dict[int, TitansState] = {}
         loads: list[torch.Tensor] = []
-        entropies: list[float] = []
+        entropies: list[torch.Tensor] = []
+        # Aux-loss-free balancing is applied after backward: mutating expert_bias during
+        # forward made a batch of N differ from N single-row passes, silently breaking
+        # gradient accumulation / micro-batching equivalence. Per-layer counts are
+        # accumulated across all micro-batches of one step by
+        # begin_bias_window() -> apply_pending_bias_update().
+        if not update_moe_bias:
+            self._pending_counts = None
         can_ckpt = (
             grad_checkpoint
             and self.training
@@ -488,12 +576,10 @@ class HuesV2Cortex(nn.Module):
                 x, counts, ent_t = torch.utils.checkpoint.checkpoint(
                     _run_layer, x, bias_snap, tag_prior, use_reentrant=False
                 )
-                ent = float(ent_t.item())
+                ent = ent_t.detach()
                 nkv = None
                 nec = None
                 nt_state = t_state
-                if update_moe_bias and x.shape[0] * x.shape[1] > 0:
-                    layer.moe.update_load_balance_bias(counts.detach())
             else:
                 x, nkv, nec, nt_state, counts, ent = layer(
                     x,
@@ -516,8 +602,18 @@ class HuesV2Cortex(nn.Module):
                 next_titans[idx] = nt_state
             loads.append(counts)
             entropies.append(ent)
+            if self._pending_counts is not None:
+                prev = self._pending_counts[idx]
+                det = counts.detach()
+                self._pending_counts[idx] = det if prev is None else prev + det
 
-        logits = self._project_logits(x, embed_weight)
+        logits = (
+            self.project_logits_chunked(
+                x, embed_weight, chunk_tokens=self.cfg.loss_chunk_tokens
+            )
+            if return_logits
+            else None
+        )
 
         mtp_logits: list[torch.Tensor] | None = None
         if future_embeds:
@@ -536,9 +632,22 @@ class HuesV2Cortex(nn.Module):
                     use_cache=False,
                     key_padding_mask=key_padding_mask,
                 )
-                mtp_logits.append(self._project_logits(h_mtp, embed_weight))
+                mtp_logits.append(
+                    self.project_logits_chunked(
+                        h_mtp, embed_weight, chunk_tokens=self.cfg.loss_chunk_tokens
+                    )
+                    if return_logits
+                    else h_mtp
+                )
 
-        mean_entropy = sum(entropies) / max(1, len(entropies))
+        if entropies:
+            # One stacked reduction instead of one host sync per Cortex layer.
+            ent_t_all = torch.stack([e.reshape(()) for e in entropies])
+            mean_entropy_t = ent_t_all.mean().detach()
+            mean_entropy = float(mean_entropy_t.item())
+        else:
+            mean_entropy_t = None
+            mean_entropy = 0.0
 
         return CortexOutput(
             logits=logits,
@@ -549,7 +658,24 @@ class HuesV2Cortex(nn.Module):
             titans_states=next_titans or None,
             expert_loads=loads,
             router_entropy=mean_entropy,
+            router_entropy_t=mean_entropy_t,
         )
+
+    def begin_bias_window(self) -> None:
+        """Open a fresh accumulator for one optimizer step's per-layer routing counts."""
+        self._pending_counts = [None] * len(self.layers)
+
+    @torch.no_grad()
+    def apply_pending_bias_update(self) -> None:
+        """Apply the DeepSeek-style aux-loss-free router bias update for the last forward."""
+        pending = getattr(self, "_pending_counts", None)
+        if not pending:
+            self._pending_counts = None
+            return
+        for layer, counts in zip(self.layers, pending):
+            if counts is not None and counts.numel() > 0:
+                layer.moe.update_load_balance_bias(counts)
+        self._pending_counts = None
 
     @torch.no_grad()
     def draft_mtp(

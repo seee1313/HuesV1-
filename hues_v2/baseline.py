@@ -276,7 +276,14 @@ class BaselineGPT(nn.Module):
             "active_cortex_step": total,
         }
 
-    def save_checkpoint(self, path: str | Path, extra_meta: dict | None = None) -> None:
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        extra_meta: dict | None = None,
+        optimizer_state: dict | None = None,
+        scaler_state: dict | None = None,
+        optimizer_type: str = "apollo",
+    ) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -289,6 +296,19 @@ class BaselineGPT(nn.Module):
         tmp_path = path.with_suffix(path.suffix + ".tmp")
         torch.save(payload, tmp_path)
         os.replace(tmp_path, path)
+
+        if optimizer_state is not None:
+            opt_payload: dict = {
+                "optimizer_type": optimizer_type,
+                "train_step": (extra_meta or {}).get("train_step", 0),
+                "optimizer_state": optimizer_state,
+            }
+            if scaler_state is not None:
+                opt_payload["scaler_state"] = scaler_state
+            opt_path = Path(f"{path}.opt.pt")
+            opt_tmp = opt_path.with_suffix(opt_path.suffix + ".tmp")
+            torch.save(opt_payload, opt_tmp)
+            os.replace(opt_tmp, opt_path)
 
     @classmethod
     def load_checkpoint(

@@ -41,9 +41,11 @@ class HuesV2Model(nn.Module):
         update_titans: bool = False,
         update_moe_bias: bool = True,
         compute_mtp: bool = True,
+        grad_accum: int = 1,
     ) -> dict:
         token_embeds = self.embed(input_ids)
         bsz, seq_len = input_ids.shape
+        loss_chunk = max(0, int(getattr(self.cfg, "loss_chunk_tokens", 0) or 0))
 
         # Future shifted embeddings for Cortex Multi-Token Prediction (MTP)
         # Reuses token_embeds without an extra embedding table lookup.
@@ -79,6 +81,10 @@ class HuesV2Model(nn.Module):
             update_titans=update_titans,
             update_moe_bias=update_moe_bias and self.training,
             grad_checkpoint=self.cfg.use_grad_checkpoint,
+            # While training we only need the hidden state: projecting 32K logits for the whole
+            # batch at once is the single largest activation and caps Colab batch size.
+            return_logits=not (self.training and targets is not None and loss_chunk > 0),
+            grad_accum=grad_accum,
         )
 
         result: dict = {
@@ -88,6 +94,7 @@ class HuesV2Model(nn.Module):
             "assoc_query": stem_out.assoc_query,
             "stem_loops": stem_out.loops_used,
             "router_entropy": cortex_out.router_entropy,
+            "router_entropy_t": cortex_out.router_entropy_t,
             "expert_loads": cortex_out.expert_loads,
             "titans_states": cortex_out.titans_states,
             "hidden": cortex_out.hidden,
@@ -95,23 +102,53 @@ class HuesV2Model(nn.Module):
 
         if targets is not None:
             vocab_sz = self.cfg.vocab_size
-            cortex_loss = F.cross_entropy(
-                cortex_out.logits.float().reshape(-1, vocab_sz),
-                targets.reshape(-1),
-                ignore_index=pad_id,
-            )
-
-            mtp_loss = cortex_loss.new_zeros(())
-            if cortex_out.mtp_logits:
-                for step_i, m_logits in enumerate(cortex_out.mtp_logits, start=1):
-                    if seq_len <= step_i:
-                        continue
-                    t_shifted = targets[:, step_i:].reshape(-1)
-                    l_shifted = m_logits[:, :-step_i, :].float().reshape(-1, vocab_sz)
-                    mtp_loss = mtp_loss + F.cross_entropy(
-                        l_shifted, t_shifted, ignore_index=pad_id
+            chunk = loss_chunk
+            if cortex_out.logits is None and chunk > 0:
+                # Fused path: hidden states -> chunked CE, full logits never exist.
+                cortex_loss = self.cortex.chunked_ce_loss(
+                    cortex_out.hidden,
+                    targets,
+                    self.embed.weight,
+                    pad_id=pad_id,
+                    chunk_tokens=chunk,
+                )
+                mtp_loss = cortex_loss.new_zeros(())
+                if cortex_out.mtp_logits:
+                    for step_i, m_hidden in enumerate(cortex_out.mtp_logits, start=1):
+                        if seq_len <= step_i:
+                            continue
+                        mtp_loss = mtp_loss + self.cortex.chunked_ce_loss(
+                            m_hidden,
+                            targets,
+                            self.embed.weight,
+                            pad_id=pad_id,
+                            chunk_tokens=chunk,
+                            ignore_prefix=step_i,
+                        )
+                    mtp_loss = mtp_loss / max(1, len(cortex_out.mtp_logits))
+            else:
+                loss_logits = cortex_out.logits
+                if loss_logits is None:
+                    loss_logits = self.cortex.project_logits_chunked(
+                        cortex_out.hidden, self.embed.weight, chunk_tokens=512
                     )
-                mtp_loss = mtp_loss / max(1, len(cortex_out.mtp_logits))
+                    cortex_out.logits = loss_logits
+                cortex_loss = F.cross_entropy(
+                    loss_logits.float().reshape(-1, vocab_sz),
+                    targets.reshape(-1),
+                    ignore_index=pad_id,
+                )
+                mtp_loss = cortex_loss.new_zeros(())
+                if cortex_out.mtp_logits:
+                    for step_i, m_logits in enumerate(cortex_out.mtp_logits, start=1):
+                        if seq_len <= step_i:
+                            continue
+                        t_shifted = targets[:, step_i:].reshape(-1)
+                        l_shifted = m_logits[:, :-step_i, :].float().reshape(-1, vocab_sz)
+                        mtp_loss = mtp_loss + F.cross_entropy(
+                            l_shifted, t_shifted, ignore_index=pad_id
+                        )
+                    mtp_loss = mtp_loss / max(1, len(cortex_out.mtp_logits))
 
             tag_loss = cortex_loss.new_zeros(())
             if tag_targets is not None:
@@ -149,6 +186,11 @@ class HuesV2Model(nn.Module):
             result["tag_loss"] = tag_loss
 
         return result
+
+    @torch.no_grad()
+    def apply_pending_bias_update(self) -> None:
+        """Call once after the optimizer step: applies the MoE load-balancing bias delta."""
+        self.cortex.apply_pending_bias_update()
 
     @torch.no_grad()
     def analyze_prompt(
@@ -617,7 +659,22 @@ class HuesV2Model(nn.Module):
             "active_stem_plus_cortex": active_stem_plus_cortex,
         }
 
-    def save_checkpoint(self, path: str | Path, extra_meta: dict | None = None) -> None:
+    def optimizer_sidecar_path(self, path: str | Path) -> Path:
+        return Path(f"{path}.opt.pt")
+
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        extra_meta: dict | None = None,
+        optimizer_state: dict | None = None,
+        scaler_state: dict | None = None,
+        optimizer_type: str = "apollo",
+    ) -> None:
+        """
+        Write the model checkpoint, and - when `optimizer_state` is given - a sibling
+        `<ckpt>.opt.pt`. Both are written atomically. Keeping them as two files makes an
+        interrupted Colab copy non-destructive: the 2 GB model never waits on the optimizer.
+        """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         experts_per_layer = [len(layer.moe.experts) for layer in self.cortex.layers]
@@ -637,6 +694,19 @@ class HuesV2Model(nn.Module):
         tmp_path = path.with_suffix(path.suffix + ".tmp")
         torch.save(payload, tmp_path)
         os.replace(tmp_path, path)
+
+        if optimizer_state is not None:
+            opt_payload: dict = {
+                "optimizer_type": optimizer_type,
+                "train_step": (extra_meta or {}).get("train_step", 0),
+                "optimizer_state": optimizer_state,
+            }
+            if scaler_state is not None:
+                opt_payload["scaler_state"] = scaler_state
+            opt_path = self.optimizer_sidecar_path(path)
+            opt_tmp = opt_path.with_suffix(opt_path.suffix + ".tmp")
+            torch.save(opt_payload, opt_tmp)
+            os.replace(opt_tmp, opt_path)
 
     @classmethod
     def load_checkpoint(
