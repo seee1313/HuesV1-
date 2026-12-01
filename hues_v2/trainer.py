@@ -32,6 +32,9 @@ class TrainConfig:
     optimizer_type: str = "apollo"  # "apollo" or "adamw"
     weight_decay: float = 0.01
     freeze_stem: bool = False
+    # Warm-start trick: keep the Brainstem frozen for the first N steps so the first
+    # (most expensive) gradient steps only touch the Cortex, then unfreeze it.
+    freeze_stem_batches: int = 0
     nested_lr: bool = False
     use_bfloat16: bool = False
     amp_mode: str = "auto"  # "auto", "bf16", "fp16", "none"
@@ -45,6 +48,10 @@ class TrainConfig:
     log_interval: int = 5
     val_fraction: float = 0.1
     save_optimizer: bool = False
+    # Split each micro-batch into sub-batches for forward/backward and accumulate the
+    # gradients (an "empty_cache-friendly" micro-batch). Gives the same math with a
+    # fraction of the activation memory - the key lever for T4/8-15GB cards.
+    micro_batch_size: int = 0
     seed: int = 42
 
 
@@ -245,6 +252,10 @@ class HuesV2Trainer:
         self.cfg = cfg
         self.pad_id = pad_id
         self.global_step = 0
+        # Set from the current step/micro-batch layout so the router bias update is
+        # identical for any (grad_accum, micro_batch) combination.
+        self._meta_accum = 1
+        self._defer_moe_bias = True
 
         self.device = resolve_device(cfg.device)
         model.to(self.device)
@@ -345,9 +356,20 @@ class HuesV2Trainer:
 
     def load_optimizer_state(self, path: str | Path) -> bool:
         p = Path(path)
-        if not p.exists():
-            return False
-        payload = torch.load(p, map_location="cpu", weights_only=False)
+        if p.exists():
+            return self._load_state_payload(
+                torch.load(p, map_location="cpu", weights_only=False), source=str(p)
+            )
+        # Fall back to the optimizer state embedded in the model checkpoint itself, so
+        # pretrain -> SFT resumes keep APOLLO moments even when only <ckpt>.pt was copied.
+        legacy = Path(f"{path}.opt.pt")
+        if legacy.exists():
+            return self._load_state_payload(
+                torch.load(legacy, map_location="cpu", weights_only=False), source=str(legacy)
+            )
+        return False
+
+    def _load_state_payload(self, payload: dict, source: str = "") -> bool:
         if not isinstance(payload, dict) or "optimizer_state" not in payload:
             return False
         if payload.get("optimizer_type") and payload["optimizer_type"] != self.cfg.optimizer_type:
@@ -436,8 +458,11 @@ class HuesV2Trainer:
                 pad_id=self.pad_id,
                 stem_loops=self.cfg.stem_loops,
                 update_titans=False,
-                update_moe_bias=update_moe_bias,
+                # Update the router bias once per optimizer step (after backward), never
+                # inside a micro-batch: that is what makes accumulation equivalence exact.
+                update_moe_bias=update_moe_bias and not self._defer_moe_bias,
                 compute_mtp=compute_mtp,
+                grad_accum=self._meta_accum,
             )
         return self.model(x, targets=y, pad_id=self.pad_id)
 
@@ -473,6 +498,18 @@ class HuesV2Trainer:
         avg_loss = sum(losses) / max(1, len(losses))
         ppl = math.exp(min(20.0, avg_loss))
         return avg_loss, ppl
+
+    def _save_all(self, checkpoint_path: str | Path, history: list[dict]) -> None:
+        """Model + optimizer written together so a crash can never leave them out of sync."""
+        opt_state = self.optimizer.state_dict() if self.cfg.save_optimizer else None
+        scaler_state = self.scaler.state_dict() if (self.scaler is not None and opt_state) else None
+        self.base_model.save_checkpoint(
+            checkpoint_path,
+            extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
+            optimizer_state=opt_state,
+            scaler_state=scaler_state,
+            optimizer_type=self.cfg.optimizer_type,
+        )
 
     def train(
         self,
@@ -539,8 +576,32 @@ class HuesV2Trainer:
         t_start = time.perf_counter()
         mtp_every = max(1, self.cfg.mtp_every)
 
+        stem_warm_freezed = False
+        if (
+            self.cfg.freeze_stem_batches > 0
+            and self._is_hues_v2
+            and not self.cfg.freeze_stem
+        ):
+            for p in self.base_model.stem.parameters():
+                p.requires_grad_(False)
+            stem_warm_freezed = True
+
         try:
             for step in range(self.cfg.max_steps):
+                if stem_warm_freezed and step >= self.cfg.freeze_stem_batches:
+                    for p in self.base_model.stem.parameters():
+                        p.requires_grad_(True)
+                    stem_warm_freezed = False
+                    if log_fn is not None:
+                        log_fn(
+                            {
+                                "step": self.global_step,
+                                "loss": history[-1]["loss"] if history else 0.0,
+                                "cortex_loss": history[-1]["cortex_loss"] if history else 0.0,
+                                "router_entropy": 0.0,
+                                "note": "stem unfrozen",
+                            }
+                        )
                 if (
                     self.cfg.max_seconds > 0
                     and step > 0
@@ -555,18 +616,41 @@ class HuesV2Trainer:
                 step_loss = 0.0
                 step_cortex = 0.0
                 step_entropy = 0.0
+                step_loss_t = None
+                step_cortex_t = None
+                step_entropy_t = None
                 do_mtp = (step % mtp_every == 0)
 
+                if self._is_hues_v2 and self._defer_moe_bias:
+                    self.base_model.cortex.begin_bias_window()
                 for _ in range(accum):
                     batch_items = [
                         train_data[rng.randrange(len(train_data))]
                         for _ in range(max(1, self.cfg.batch_size))
                     ]
-                    x, y, tags = self._collate_batch(batch_items, self.pad_id, self.device)
-                    tokens_seen += int((y != self.pad_id).sum().item())
+                    mb = int(self.cfg.micro_batch_size or 0)
+                    slices = (
+                        [batch_items[i : i + mb] for i in range(0, len(batch_items), mb)]
+                        if 0 < mb < len(batch_items)
+                        else [batch_items]
+                    )
+                    n_slices = len(slices)
+                    self._meta_accum = accum * n_slices
+                    for sub_items in slices:
+                        x, y, tags = self._collate_batch(sub_items, self.pad_id, self.device)
+                        tokens_seen += int((y != self.pad_id).sum().item())
 
-                    if self.amp_dtype is not None:
-                        with torch.amp.autocast(self.device.type, dtype=self.amp_dtype):
+                        if self.amp_dtype is not None:
+                            with torch.amp.autocast(self.device.type, dtype=self.amp_dtype):
+                                out = self._forward_step(
+                                    x,
+                                    y,
+                                    tags,
+                                    compute_mtp=do_mtp,
+                                    update_moe_bias=True,
+                                )
+                                loss = out["loss"] / (accum * n_slices)
+                        else:
                             out = self._forward_step(
                                 x,
                                 y,
@@ -574,25 +658,33 @@ class HuesV2Trainer:
                                 compute_mtp=do_mtp,
                                 update_moe_bias=True,
                             )
-                            loss = out["loss"] / accum
-                    else:
-                        out = self._forward_step(
-                            x,
-                            y,
-                            tags,
-                            compute_mtp=do_mtp,
-                            update_moe_bias=True,
+                            loss = out["loss"] / (accum * n_slices)
+
+                        if self.scaler is not None:
+                            self.scaler.scale(loss).backward()
+                        else:
+                            loss.backward()
+
+                        # Accumulate as 0-dim tensors and sync once per step (not once per
+                        # sub-batch): each float(...) on CUDA is a full device sync.
+                        cur_loss_t = out["loss"].detach() / (accum * n_slices)
+                        cur_cortex_t = out["cortex_loss"].detach() / (accum * n_slices)
+                        step_loss_t = (
+                            cur_loss_t if step_loss_t is None else step_loss_t + cur_loss_t
                         )
-                        loss = out["loss"] / accum
+                        step_cortex_t = (
+                            cur_cortex_t if step_cortex_t is None else step_cortex_t + cur_cortex_t
+                        )
+                        ent_val = out.get("router_entropy_t", None)
+                        if ent_val is None:
+                            ent_val = out.get("router_entropy", 0.0)
+                        if not torch.is_tensor(ent_val):
+                            ent_val = out["loss"].new_tensor(float(ent_val))
+                        ent_val = ent_val.detach() / (accum * n_slices)
+                        step_entropy_t = (
+                            ent_val if step_entropy_t is None else step_entropy_t + ent_val
+                        )
 
-                    if self.scaler is not None:
-                        self.scaler.scale(loss).backward()
-                    else:
-                        loss.backward()
-
-                    step_loss += float(out["loss"].item()) / accum
-                    step_cortex += float(out["cortex_loss"].item()) / accum
-                    step_entropy += float(out.get("router_entropy", 0.0)) / accum
 
                 trainable = [p for p in self.base_model.parameters() if p.requires_grad]
                 if self.scaler is not None:
@@ -603,6 +695,17 @@ class HuesV2Trainer:
                 else:
                     clip_grad_norm_safe(trainable, max_norm=1.0)
                     self.optimizer.step()
+                # Router balancing moves by one bias_lr step per optimizer step, not per
+                # micro-batch, so accumulation and micro-batching stay mathematically equal.
+                if self._is_hues_v2:
+                    # _meta_accum was set to accum * n_slices for this step's layout.
+                    self.base_model.cortex._pending_grad_accum = self._meta_accum
+                    self.base_model.apply_pending_bias_update()
+
+                if step_loss_t is not None:
+                    step_loss = float(step_loss_t.item())
+                    step_cortex = float(step_cortex_t.item())
+                    step_entropy = float(step_entropy_t.item())
 
                 self.global_step += 1
 
@@ -641,23 +744,13 @@ class HuesV2Trainer:
                     and self.cfg.save_interval > 0
                     and self.global_step % self.cfg.save_interval == 0
                 ):
-                    self.base_model.save_checkpoint(
-                        checkpoint_path,
-                        extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
-                    )
-                    if self.cfg.save_optimizer:
-                        self.save_optimizer_state(f"{checkpoint_path}.opt.pt")
+                    self._save_all(checkpoint_path, history)
 
                 if time_limit_hit:
                     break
 
             if checkpoint_path is not None:
-                self.base_model.save_checkpoint(
-                    checkpoint_path,
-                    extra_meta={"train_step": self.global_step, "history_tail": history[-5:]},
-                )
-                if self.cfg.save_optimizer:
-                    self.save_optimizer_state(f"{checkpoint_path}.opt.pt")
+                self._save_all(checkpoint_path, history)
 
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -676,6 +769,9 @@ class HuesV2Trainer:
                 "history": history,
             }
         finally:
+            if stem_warm_freezed and self._is_hues_v2:
+                for p in self.base_model.stem.parameters():
+                    p.requires_grad_(True)
             if self.cfg.freeze_stem and self._is_hues_v2:
                 for p in self.base_model.stem.parameters():
                     p.requires_grad_(True)

@@ -61,6 +61,10 @@ class HuesV2Config:
     # Runtime / Memory optimizations (preserve checkpoint state_dict compatibility)
     engram_sparse: bool = True
     use_grad_checkpoint: bool = False
+    # Tokens per chunk when projecting the final [B*T, vocab] logits during training.
+    # Keeps the biggest single activation (32K-vocab logits + their backward buffer) small,
+    # which is what previously forced batch_size=1..2 on a 15GB T4.
+    loss_chunk_tokens: int = 512
 
     def __post_init__(self) -> None:
         self.engram_layers = tuple(self.engram_layers)
@@ -191,7 +195,9 @@ class HuesV2Config:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "HuesV2Config":
-        clean = dict(data)
+        # Tolerate configs written by an older build (extra/renamed fields) so that old
+        # checkpoints keep loading: only known dataclass fields are forwarded.
+        clean = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         if "engram_layers" in clean:
             clean["engram_layers"] = tuple(clean["engram_layers"])
         if "titans_layers" in clean:

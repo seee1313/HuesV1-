@@ -34,6 +34,12 @@ def _get_preset(name: str) -> HuesV2Config:
 
 
 def _configure_threads(threads: int = 0) -> None:
+    """CPU thread count for tokenization/BPE/CPU training.
+
+    Colab notebooks only report 2 logical CPUs; oversubscribing them (or leaving the
+    default at all cores) makes the many small GEMMs thrash. The tokenizer work here is
+    single-threaded python, so 4 is a safe ceiling.
+    """
     if threads and threads > 0:
         torch.set_num_threads(threads)
     else:
@@ -306,6 +312,8 @@ def cmd_train(args: argparse.Namespace) -> None:
     _configure_threads(args.threads)
     cfg = _get_preset(args.preset)
     cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+    if getattr(args, "loss_chunk", -1) is not None and args.loss_chunk >= 0:
+        cfg.loss_chunk_tokens = int(args.loss_chunk)
     if args.no_engram_sparse:
         cfg.engram_sparse = False
     corpus_paths = args.corpus if isinstance(args.corpus, list) else [args.corpus]
@@ -321,6 +329,12 @@ def cmd_train(args: argparse.Namespace) -> None:
         print(f"Adjusting cfg.vocab_size {cfg.vocab_size} -> {tok.vocab_size} to match {tok_path}", flush=True)
         cfg.vocab_size = tok.vocab_size
 
+    if args.resume and not Path(args.resume).exists():
+        raise SystemExit(
+            f"--resume path not found: {args.resume}\n"
+            "   (Colab wipes /content between sessions - copy the checkpoint back from Drive first)"
+        )
+
     if args.resume and Path(args.resume).exists():
         model, meta = load_any_checkpoint(args.resume)
         if tok.vocab_size > model.cfg.vocab_size:
@@ -329,6 +343,12 @@ def cmd_train(args: argparse.Namespace) -> None:
             )
         if hasattr(model.cfg, "use_grad_checkpoint"):
             model.cfg.use_grad_checkpoint = bool(args.grad_checkpoint)
+        # Keep the memory-saving chunked-logits budget; the checkpoint was saved by a build
+        # that already had it, but older files may lack the field entirely.
+        if args.loss_chunk >= 0:
+            model.cfg.loss_chunk_tokens = int(args.loss_chunk)
+        elif not hasattr(model.cfg, "loss_chunk_tokens") or not model.cfg.loss_chunk_tokens:
+            model.cfg.loss_chunk_tokens = 512
         if args.no_engram_sparse:
             for mod in model.modules():
                 if isinstance(mod, torch.nn.Embedding) and mod.sparse:
@@ -368,12 +388,14 @@ def cmd_train(args: argparse.Namespace) -> None:
         max_seconds=args.max_seconds,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum,
+        micro_batch_size=int(getattr(args, "micro_batch", 0) or 0),
         seq_len=args.seq_len,
         lr=args.lr,
         warmup_steps=warmup_steps,
         apollo_rank=args.apollo_rank,
         optimizer_type=args.opt,
         freeze_stem=args.freeze_stem,
+        freeze_stem_batches=int(getattr(args, "freeze_stem_batches", 0) or 0),
         use_bfloat16=args.bf16,
         amp_mode=args.amp,
         device=args.device,
@@ -389,9 +411,15 @@ def cmd_train(args: argparse.Namespace) -> None:
     trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
 
     opt_resume_path = args.resume_opt or (f"{args.resume}.opt.pt" if args.resume else None)
-    if opt_resume_path and Path(opt_resume_path).exists():
+    if opt_resume_path:
         if trainer.load_optimizer_state(opt_resume_path):
             print(f"Resumed optimizer state from {opt_resume_path}", flush=True)
+        elif args.resume:
+            print(
+                f"[warn] no optimizer state at {opt_resume_path} - APOLLO moments restart cold "
+                "(expect a short val_ppl spike). Use --save-opt to keep them.",
+                flush=True,
+            )
 
     def _log(rec: dict) -> None:
         msg = (
@@ -496,6 +524,7 @@ def cmd_arena(args: argparse.Namespace) -> None:
             max_seconds=args.budget_seconds,
             batch_size=args.batch_size,
             grad_accum_steps=args.grad_accum,
+        micro_batch_size=int(getattr(args, "micro_batch", 0) or 0),
             seq_len=args.seq_len,
             lr=args.lr,
             apollo_rank=args.apollo_rank,
@@ -749,12 +778,32 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--max-seconds", type=float, default=0.0)
     p_train.add_argument("--batch-size", type=int, default=2)
     p_train.add_argument("--grad-accum", type=int, default=1)
+    p_train.add_argument(
+        "--micro-batch",
+        type=int,
+        default=0,
+        help="Split each batch into sub-batches of this many sequences and accumulate grads "
+        "(same math, far less activation VRAM; use 1-2 on a 15GB T4)",
+    )
     p_train.add_argument("--seq-len", type=int, default=256)
     p_train.add_argument("--lr", type=float, default=1e-3)
     p_train.add_argument("--warmup-steps", type=int, default=-1, help="LR warmup steps (-1 = auto)")
     p_train.add_argument("--apollo-rank", type=int, default=16)
     p_train.add_argument("--opt", choices=["apollo", "adamw"], default="apollo")
     p_train.add_argument("--freeze-stem", action="store_true")
+    p_train.add_argument(
+        "--freeze-stem-batches",
+        type=int,
+        default=0,
+        help="Freeze the Brainstem for the first N steps, then unfreeze (big warm-start speedup)",
+    )
+    p_train.add_argument(
+        "--loss-chunk",
+        type=int,
+        default=-1,
+        help="Tokens per chunk when projecting 32K-vocab logits during training "
+        "(-1 = preset default 512, 0 = full logits tensor, i.e. most VRAM)",
+    )
     p_train.add_argument("--bf16", action="store_true")
     p_train.add_argument("--amp", choices=["auto", "bf16", "fp16", "none"], default="auto")
     p_train.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")

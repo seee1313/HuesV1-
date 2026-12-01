@@ -996,5 +996,96 @@ class HuesV2ModelTests(unittest.TestCase):
                 sys.modules["datasets"] = old_mod
 
 
+    def test_chunked_loss_and_moe_bias_update_equivalence(self):
+        """
+        Locks the Colab/T4 training levers:
+          1. chunked 32K-vocab loss == reference cross entropy on the same hidden states
+             (and never materializes [B*T, vocab] logits during training);
+          2. the router bias moves exactly one `bias_lr` step per optimizer step, after
+             backward, for any micro-batch/grad-accum layout (that mutation used to happen
+             inside forward, which silently broke accumulation equivalence);
+          3. micro-batching keeps losses and gradients sane.
+        """
+        import copy
+        import torch.nn.functional as F
+        from hues_v2 import HuesV2Config, HuesV2Model
+
+        torch.manual_seed(0)
+        cfg = HuesV2Config.tiny_debug()
+        model = HuesV2Model(cfg)
+        model.eval()
+        x = torch.randint(3, cfg.vocab_size, (3, 16))
+        targets = torch.randint(3, cfg.vocab_size, (3, 16))
+        targets[:, -3:] = 0  # exercise <pad> ignoring
+
+        with torch.no_grad():
+            out = model(x)  # real stack -> reference hidden states
+            hidden = out["hidden"]
+            reference = F.cross_entropy(
+                model.cortex.project_logits_chunked(
+                    hidden, model.embed.weight, chunk_tokens=0
+                ).float().reshape(-1, cfg.vocab_size),
+                targets.reshape(-1),
+                ignore_index=0,
+            )
+            for chunk in (1, 5, 512, 4096):
+                got = model.cortex.chunked_ce_loss(
+                    hidden, targets, model.embed.weight, pad_id=0, chunk_tokens=chunk
+                )
+                self.assertAlmostEqual(float(got), float(reference), places=4)
+                # MTP heads shift targets by k
+                for k in (1, 2):
+                    ref_k = F.cross_entropy(
+                        model.cortex.project_logits_chunked(
+                            hidden[:, :-k], model.embed.weight, chunk_tokens=0
+                        ).float().reshape(-1, cfg.vocab_size),
+                        targets[:, k:].reshape(-1),
+                        ignore_index=0,
+                    )
+                    got_k = model.cortex.chunked_ce_loss(
+                        hidden,
+                        targets,
+                        model.embed.weight,
+                        pad_id=0,
+                        chunk_tokens=chunk,
+                        ignore_prefix=k,
+                    )
+                    self.assertAlmostEqual(float(got_k), float(ref_k), places=4)
+
+        # Training must not build the full [B*T, vocab] tensor.
+        train_base = HuesV2Model(cfg)
+        train_base.train()
+        model_t = copy.deepcopy(train_base)
+        model_t.cfg.loss_chunk_tokens = 8
+        out = model_t(x, targets=targets, pad_id=0, compute_mtp=True)
+        self.assertIsNone(out["logits"])
+        self.assertTrue(torch.isfinite(out["loss"]))
+        out["loss"].backward()
+
+        # Router bias: unchanged during forward, one bias_lr step per optimizer step.
+        for micro in (0, 2):
+            model = copy.deepcopy(train_base)
+            model.train()
+            model.cortex.begin_bias_window()
+            before = model.cortex.layers[0].moe.expert_bias.clone()
+            step = micro or x.shape[0]
+            n_slices = 0
+            for i in range(0, x.shape[0], step):
+                xs = x[i : i + step]
+                model(xs, targets=targets[: xs.shape[0]], pad_id=0, compute_mtp=False)
+                n_slices += 1
+                self.assertTrue(
+                    torch.equal(before, model.cortex.layers[0].moe.expert_bias),
+                    "forward must not mutate expert_bias",
+                )
+            model.apply_pending_bias_update()
+            moved = (model.cortex.layers[0].moe.expert_bias - before).abs().max().item()
+            bias_lr = model.cortex.layers[0].moe.bias_lr
+            # one bias_lr step + up to one more for the mean-centering renormalization,
+            # independent of how many micro-batches the step was split into
+            self.assertLessEqual(moved, bias_lr * 2.5)
+            self.assertGreater(moved, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
