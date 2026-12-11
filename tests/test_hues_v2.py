@@ -1,4 +1,6 @@
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -9,6 +11,21 @@ except ModuleNotFoundError:
 
 
 class TokenizerAndDataTests(unittest.TestCase):
+    def test_public_pure_python_api_works_without_torch(self):
+        script = """
+import builtins
+original_import = builtins.__import__
+def no_torch(name, *args, **kwargs):
+    if name == 'torch' or name.startswith('torch.'):
+        raise ModuleNotFoundError('simulated missing optional dependency: torch')
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = no_torch
+from hues_v2 import ByteBPETokenizer, infer_tags_from_text
+assert ByteBPETokenizer().decode(ByteBPETokenizer().encode('Привет')) == 'Привет'
+assert infer_tags_from_text('Как дела?')
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
+
     def test_byte_bpe_lossless_roundtrip_and_persistence(self):
         from hues_v2.tokenizer import ByteBPETokenizer
 
@@ -1107,6 +1124,38 @@ class HuesV2ModelTests(unittest.TestCase):
         self.assertTrue(torch.equal(o_old, o_new))
         self.assertTrue(torch.equal(c_old, c_new))
         self.assertEqual(float(e_old), float(e_new))
+
+    def test_v21_sigmoid_empty_admission_keeps_backward_finite(self):
+        """Tokens rejected by every expert must not create NaNs through masked softmax."""
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD
+
+        moe = DeepSeekMoELayer(
+            d_model=8,
+            shared_d_ff=12,
+            n_experts=3,
+            expert_d_ff=8,
+            routing=ROUTING_THRESHOLD,
+            target_experts_per_token=1.0,
+            gate_k_max=3,
+        )
+        # Row 0 is admitted by two experts; row 1 is deliberately rejected by all three.
+        # The latter must use the shared expert only, without poisoning row 0's router grads.
+        z = torch.tensor([[2.0, 1.0, -2.0], [-2.0, -2.0, -2.0]], requires_grad=True)
+        admitted = moe._admit(z.detach(), torch.zeros(3))
+        probs = moe._masked_softmax(z, admitted)
+        self.assertTrue(bool(torch.isfinite(probs).all()))
+        self.assertAlmostEqual(float(probs[0].sum().detach()), 1.0, places=6)
+        self.assertEqual(float(probs[1].sum().detach()), 0.0)
+
+        counts, tok_idx, exp_idx, weights = moe._route_threshold(z, torch.zeros(3))
+        self.assertEqual(int(counts.sum()), 2)
+        self.assertEqual(tok_idx.tolist(), [0, 0])
+        self.assertEqual(exp_idx.tolist(), [0, 1])
+        self.assertTrue(bool(torch.isfinite(weights).all()))
+
+        weights.square().sum().backward()
+        self.assertIsNotNone(z.grad)
+        self.assertTrue(bool(torch.isfinite(z.grad).all()), z.grad)
 
     def test_v21_threshold_routing_semantics(self):
         """Variable expert count, per-token decision, and calibration to the requested rate."""
