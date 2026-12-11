@@ -102,6 +102,8 @@ class DeepSeekMoELayer(nn.Module):
         gate_k_max: int = 4,
         min_admit_rate: float = 0.02,
         gate_bias_lr: float | None = None,
+        straight_through_weights: bool = True,
+        cover_floor: bool = False,
     ) -> None:
         super().__init__()
         if routing not in ROUTING_MODES:
@@ -122,6 +124,14 @@ class DeepSeekMoELayer(nn.Module):
         self.target_experts_per_token = float(target_experts_per_token)
         self.gate_k_max = max(1, min(int(gate_k_max), n_experts))
         self.min_admit_rate = float(min_admit_rate)
+        # Forward-identical, backward-different weighting (see `_masked_softmax`). Masked
+        # softmax saturates at w=1 for a token with a single admitted expert, which kills the
+        # router gradient for ~40-70% of tokens; the straight-through form keeps the exact same
+        # forward value and restores that signal.
+        self.straight_through_weights = bool(straight_through_weights)
+        # Optional floor: a token no threshold admits still runs its best expert. Costs ~0.2
+        # extra experts per token, gives the ~25% uncovered tokens a routed branch at all.
+        self.cover_floor = bool(cover_floor)
 
         self.shared_expert = SwiGLU(d_model, shared_d_ff)
         self.experts = nn.ModuleList(
@@ -179,17 +189,42 @@ class DeepSeekMoELayer(nn.Module):
             bounded = torch.zeros_like(admitted)
             bounded.scatter_(1, keep, True)
             admitted = admitted & bounded
+        if self.cover_floor:
+            # "Фейсконтроль" without a floor leaves ~25% of tokens with no routed branch at all
+            # (shared expert only). The floor admits the single most confident expert for those
+            # tokens, so every token gets exactly the same treatment at train and decode time.
+            empty = ~admitted.any(dim=-1)
+            if bool(empty.any()):
+                best = s.argmax(dim=-1)
+                admitted = admitted.clone()
+                admitted[empty, best[empty]] = True
         return admitted
 
-    @staticmethod
-    def _masked_softmax(z: torch.Tensor, admitted: torch.Tensor) -> torch.Tensor:
-        """Softmax on admitted experts, returning zeros for rows with no admission."""
+    def _masked_softmax(self, z: torch.Tensor, admitted: torch.Tensor) -> torch.Tensor:
+        """Mixing weights over the admitted experts, normalised to sum to 1.
+
+        The forward value is exactly `softmax(z)` restricted to the admitted experts (so cache /
+        decode behaviour and every checkpoint stay identical). The *backward* is deliberately
+        straight-through: the normaliser is treated as a constant.
+
+        Why: plain masked softmax saturates for a token admitted by one expert - `w == 1`
+        everywhere, so `dL/dz == 0` for that token - and a token admitted by none contributes
+        nothing at all. Measured on the 2.1 router at target 1.5: 39% of tokens had exactly one
+        expert and 28% had none, i.e. two thirds of the data taught the router nothing, and the
+        router's total |grad| was 0.076 vs 0.129 for top-2. With the normaliser detached the same
+        forward value is produced from `u = softmax(z)` over *all* experts, so the rejected
+        experts still get gradient through the softmax denominator (they learn to stay rejected)
+        and a single admitted expert gets `1 - u_e` instead of 0.
+        """
         has_admission = admitted.any(dim=-1, keepdim=True)
-        z_masked = z.masked_fill(~admitted, float("-inf"))
-        # Softmax([-inf, ...]) is NaN for an uncovered token. Give those rows finite dummy
-        # logits for the softmax itself, then zero them out; they produce no routed pairs.
-        z_masked = torch.where(has_admission, z_masked, torch.zeros_like(z_masked))
-        probs = torch.softmax(z_masked, dim=-1)
+        dense = torch.softmax(z, dim=-1)
+        masked = dense.masked_fill(~admitted, 0.0)
+        denom = masked.sum(dim=-1, keepdim=True)
+        if self.straight_through_weights:
+            probs = masked / denom.clamp_min(1e-9).detach()
+        else:
+            probs = masked / denom.clamp_min(1e-9)
+        # Uncovered rows have denom == 0; they produce no routed pairs, so zero them out.
         return probs.masked_fill(~has_admission, 0.0)
 
     @torch.no_grad()

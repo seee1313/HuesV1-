@@ -1204,6 +1204,86 @@ class HuesV2ModelTests(unittest.TestCase):
                 0.0,
             )
 
+    def test_v21_straight_through_weights_keep_router_gradient(self):
+        """Forward-identical weighting, but a single-admitted-expert token must teach the router.
+
+        Plain masked softmax yields `w == 1` for such a token, so `dL/dz == 0` and the router
+        learns nothing from it. Measured on the 2.1 router at target 1.5, 39% of tokens had
+        exactly one expert and 28% had none, so two thirds of the data carried no router signal
+        (total |grad| 0.076 vs 0.129 for top-2). The straight-through form keeps the exact same
+        forward value and restores the gradient.
+        """
+        import copy
+
+        import torch
+
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD
+
+        kwargs = dict(
+            d_model=16,
+            shared_d_ff=8,
+            n_experts=6,
+            expert_d_ff=8,
+            num_tags=8,
+            routing=ROUTING_THRESHOLD,
+            target_experts_per_token=1.5,
+            gate_k_max=4,
+        )
+        legacy = DeepSeekMoELayer(straight_through_weights=False, **kwargs)
+        modern = DeepSeekMoELayer(straight_through_weights=True, **kwargs)
+        modern.load_state_dict(copy.deepcopy(legacy.state_dict()))
+        for layer in (legacy, modern):
+            layer._needs_calibration = False
+
+        def single_expert_grad(layer):
+            z = torch.tensor([[3.0, -3.0, -3.0, -3.0, -3.0, -3.0]], requires_grad=True)
+            admitted = layer._admit(z.detach(), layer.expert_gate_b.unsqueeze(0))
+            self.assertEqual(int(admitted.sum()), 1)
+            weights = layer._masked_softmax(z, admitted)
+            self.assertAlmostEqual(float(weights.sum().detach()), 1.0, places=6)
+            weights.sum().backward()
+            return float(z.grad.abs().sum().detach())
+
+        self.assertEqual(single_expert_grad(legacy), 0.0)
+        self.assertGreater(single_expert_grad(modern), 0.0)
+
+        # Same weights, same routing: the forward pass must not change by even one ulp.
+        x = torch.randn(3, 20, 16)
+        tags = torch.rand(3, 20, 8)
+        out_l, counts_l, _ = legacy(x, tag_prior=tags)
+        out_m, counts_m, _ = modern(x, tag_prior=tags)
+        self.assertTrue(torch.equal(out_l, out_m))
+        self.assertTrue(torch.equal(counts_l, counts_m))
+
+    def test_v21_cover_floor_admits_one_expert_for_uncovered_tokens(self):
+        """The optional floor removes the zero-expert hole without touching covered tokens."""
+        import torch
+
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD
+
+        kwargs = dict(
+            d_model=8,
+            shared_d_ff=8,
+            n_experts=4,
+            expert_d_ff=8,
+            num_tags=4,
+            routing=ROUTING_THRESHOLD,
+            target_experts_per_token=1.0,
+            gate_k_max=4,
+        )
+        strict = DeepSeekMoELayer(cover_floor=False, **kwargs)
+        floored = DeepSeekMoELayer(cover_floor=True, **kwargs)
+        floored.load_state_dict(strict.state_dict())
+        z = torch.tensor([[3.0, -3.0, -3.0, -3.0], [-3.0, -3.0, -3.0, -3.0]])
+        b = torch.full((4,), 0.5)
+        strict_mask = strict._admit(z, b)
+        floor_mask = floored._admit(z, b)
+        self.assertEqual(int(strict_mask.sum()), 1)
+        # Same admitted expert for the covered row, plus the best one for the uncovered row.
+        self.assertTrue(torch.equal(strict_mask[0], floor_mask[0]))
+        self.assertEqual(int(floor_mask[1].sum()), 1)
+        self.assertEqual(int(floor_mask[1].nonzero()[0]), 0)
+
     def test_v21_controller_rebalances_starved_experts(self):
         """A deliberately lopsided router must be pulled back by `b_e` alone."""
         from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD, sigmoid_b_for_rate
@@ -1405,6 +1485,43 @@ class HuesV2ModelTests(unittest.TestCase):
             )
             self.assertIsNone(model.cortex._pending_counts)
             self.assertEqual(int(model.cortex._pending_tokens), 0)
+
+    def test_router_lr_scale_moves_router_into_its_own_group(self):
+        """The threshold router can be trained slower than the experts, without duplicate params."""
+        import torch
+
+        from hues_v2 import HuesV2Config, HuesV2Model
+        from hues_v2.trainer import HuesV2Trainer, TrainConfig
+
+        cfg = HuesV2Config.tiny_debug()
+        cfg.moe_routing = "sigmoid_threshold"
+        torch.manual_seed(0)
+        model = HuesV2Model(cfg)
+        train_cfg = TrainConfig(
+            max_steps=1, batch_size=1, seq_len=8, lr=1e-3, warmup_steps=0, device="cpu",
+            val_fraction=0, eval_interval=10**9, save_interval=10**9, log_interval=10**9,
+            router_lr_scale=0.25,
+        )
+        trainer = HuesV2Trainer(model, train_cfg, pad_id=0)
+        groups = trainer.optimizer.param_groups
+        router_ids = {
+            id(p)
+            for layer in model.cortex.layers
+            for p in list(layer.moe.router.parameters())
+            + list(layer.moe.tag_prior_proj.parameters())
+        }
+        seen: list[int] = []
+        router_group = None
+        for grp in groups:
+            ids = [id(p) for p in grp["params"]]
+            seen.extend(ids)
+            if router_ids & set(ids):
+                self.assertEqual(set(ids), router_ids, "router group must hold exactly the gates")
+                router_group = grp
+        self.assertIsNotNone(router_group)
+        self.assertAlmostEqual(float(router_group["lr"]), 1e-3 * 0.25, places=9)
+        self.assertEqual(len(seen), len(set(seen)), "a parameter landed in two groups")
+        self.assertEqual(set(seen), {id(p) for p in model.parameters() if p.requires_grad})
 
     def test_v21_loaded_checkpoint_keeps_its_fitted_thresholds(self):
         """Regression: reloading or evaluating must not re-fit `b_e` on the incoming batch.

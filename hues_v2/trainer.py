@@ -52,6 +52,11 @@ class TrainConfig:
     # by ~2x between batches, so this is what keeps the first thousands of tokens at the
     # requested expert count; afterwards the controller holds it.
     gate_warmup_steps: int = 50
+    # Learning-rate multiplier for `router` / `tag_prior_proj` (threshold routing). The
+    # admission decision is a hard threshold on `z`, so experts-per-token is a step function of
+    # the router weights: at the main LR one optimizer step moved the ept of the *same batch* by
+    # 0.58 on average (up to 2.0 in one layer), which the slow `b_e` controller cannot follow.
+    router_lr_scale: float = 1.0
     save_optimizer: bool = False
     # Split each micro-batch into sub-batches for forward/backward and accumulate the
     # gradients (an "empty_cache-friendly" micro-batch). Gives the same math with a
@@ -293,6 +298,9 @@ class HuesV2Trainer:
                 }
             ]
         self.base_group_lrs = [g["lr"] for g in groups]
+        if self._is_hues_v2 and float(getattr(self.cfg, "router_lr_scale", 1.0)) != 1.0:
+            self._split_router_param_group(groups, float(self.cfg.router_lr_scale))
+            self.base_group_lrs = [g["lr"] for g in groups]
 
         if cfg.optimizer_type == "adamw":
             self.optimizer: torch.optim.Optimizer = torch.optim.AdamW(
@@ -311,6 +319,37 @@ class HuesV2Trainer:
             torch.amp.GradScaler("cuda")
             if (self.device.type == "cuda" and self.amp_dtype == torch.float16)
             else None
+        )
+
+    def _split_router_param_group(self, groups: list[dict], scale: float) -> None:
+        """Move `router` / `tag_prior_proj` into their own param group with a scaled LR.
+
+        The threshold router decides admission with `z > b_e`, i.e. experts-per-token is a step
+        function of the router weights. Measured with the main LR: one optimizer step changed the
+        ept of the very same batch by 0.58 on average and by up to 2.0 in a single layer, which
+        the (necessarily slow) `b_e` controller cannot follow - that is where the per-layer ept
+        spray comes from. A slower router makes the threshold decision less jumpy without
+        touching expert capacity.
+        """
+        router_ids = set()
+        for layer in getattr(self.base_model.cortex, "layers", []):
+            for p in layer.moe.router.parameters():
+                router_ids.add(id(p))
+            for p in layer.moe.tag_prior_proj.parameters():
+                router_ids.add(id(p))
+        if not router_ids:
+            return
+        router_params: list[torch.nn.Parameter] = []
+        for grp in groups:
+            keep, moved = [], []
+            for p in grp["params"]:
+                (moved if id(p) in router_ids else keep).append(p)
+            grp["params"] = keep
+            router_params.extend(moved)
+        if not router_params:
+            return
+        groups.append(
+            {"params": router_params, "lr": float(groups[0]["lr"]) * scale}
         )
 
     def _resolve_amp_dtype(self) -> torch.dtype | None:
