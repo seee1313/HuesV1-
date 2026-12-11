@@ -1328,6 +1328,140 @@ class HuesV2ModelTests(unittest.TestCase):
             self.assertEqual(reloaded.cfg.moe_routing, "sigmoid_threshold")
             self.assertAlmostEqual(reloaded.cfg.moe_target_experts, 1.5)
 
+    def test_trainer_bias_window_reaches_the_router(self):
+        """Regression: the trainer's deferred-update window must survive the forward.
+
+        `HuesV2Trainer._forward_step` used to pass `update_moe_bias and not _defer_moe_bias`
+        (always False) into `HuesV2Cortex.forward`, which *cleared* the accumulator that
+        `begin_bias_window()` had just opened. Every post-step `apply_pending_bias_update()`
+        was therefore a silent no-op in real training: neither the 2.0 `expert_bias` nor the
+        2.1 `expert_gate_b` controller ever moved, while `bench_routing.py` (which calls the
+        model directly) measured a working controller. For 2.1 that meant the admission
+        thresholds froze after warm-up and the expert count drifted to 2x the target.
+        """
+        import torch
+
+        from hues_v2 import HuesV2Config, HuesV2Model
+        from hues_v2.trainer import HuesV2Trainer, TrainConfig
+
+        for routing, buffer_name in (
+            ("topk_softmax", "expert_bias"),
+            ("sigmoid_threshold", "expert_gate_b"),
+        ):
+            cfg = HuesV2Config.tiny_debug()
+            cfg.moe_routing = routing
+            torch.manual_seed(0)
+            model = HuesV2Model(cfg)
+            train_cfg = TrainConfig(
+                max_steps=1,
+                batch_size=2,
+                seq_len=16,
+                lr=1e-3,
+                warmup_steps=1,
+                device="cpu",
+                val_fraction=0,
+                eval_interval=10**9,
+                save_interval=10**9,
+                log_interval=10**9,
+                gate_warmup_steps=0,
+                pack_sequences=False,
+            )
+            trainer = HuesV2Trainer(model, train_cfg, pad_id=0)
+            moe = model.cortex.layers[0].moe
+            moe._needs_calibration = False  # isolate the controller from calibration
+            with torch.no_grad():
+                moe.router.weight[0] *= 8.0  # a lopsided router must force a correction
+            buffer = getattr(moe, buffer_name)
+            before = buffer.clone()
+
+            x = torch.randint(3, cfg.vocab_size, (2, 16))
+            y = torch.randint(3, cfg.vocab_size, (2, 16))
+            tags = torch.rand(2, 16, cfg.num_tags)
+
+            model.cortex.begin_bias_window(calibrate=False)
+            out = trainer._forward_step(
+                x, y, tags, compute_mtp=False, update_moe_bias=True
+            )
+            self.assertIsNotNone(
+                model.cortex._pending_counts,
+                f"{routing}: the trainer's forward erased the deferred-bias window",
+            )
+            # An eval pass in the middle of the step must neither wipe the window nor add
+            # tokens to the controller's denominator.
+            model.eval()
+            tokens_before = model.cortex._pending_tokens
+            trainer._forward_step(x, y, tags, compute_mtp=False, update_moe_bias=False)
+            self.assertIsNotNone(model.cortex._pending_counts)
+            self.assertEqual(model.cortex._pending_tokens, tokens_before)
+            model.train()
+
+            out["loss"].backward()
+            trainer.optimizer.step()
+            model.apply_pending_bias_update()
+
+            moved = float((buffer - before).abs().max())
+            self.assertGreater(
+                moved, 0.0, f"{routing}: the load-balancing controller never moved {buffer_name}"
+            )
+            self.assertIsNone(model.cortex._pending_counts)
+            self.assertEqual(int(model.cortex._pending_tokens), 0)
+
+    def test_v21_loaded_checkpoint_keeps_its_fitted_thresholds(self):
+        """Regression: reloading or evaluating must not re-fit `b_e` on the incoming batch.
+
+        `_needs_calibration` is armed by the constructor and is not part of the state dict, so
+        a freshly loaded 2.1 checkpoint used to calibrate itself on the first chat/eval batch,
+        overwriting the thresholds the training run had fitted (measured: |db| up to ~1.0 logit
+        and 0.88 -> 1.15 experts/token) and making identical prompts route differently after
+        every reload.
+        """
+        import tempfile
+
+        import torch
+
+        from hues_v2 import HuesV2Config, HuesV2Model
+        from hues_v2.moe import ROUTING_THRESHOLD
+
+        cfg = HuesV2Config.tiny_debug()
+        cfg.moe_routing = ROUTING_THRESHOLD
+        torch.manual_seed(0)
+        model = HuesV2Model(cfg)
+        # Pretend the training run fitted these thresholds.
+        fitted = torch.linspace(-1.5, 1.5, cfg.cortex_n_experts)
+        for layer in model.cortex.layers:
+            layer.moe.expert_gate_b.copy_(fitted)
+            layer.moe._needs_calibration = False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "thr.pt")
+            model.save_checkpoint(path, extra_meta={"train_step": 3})
+            loaded, _ = HuesV2Model.load_checkpoint(path)
+
+        for layer in loaded.cortex.layers:
+            self.assertFalse(layer.moe._needs_calibration)
+            self.assertTrue(torch.allclose(layer.moe.expert_gate_b, fitted))
+
+        x = torch.randint(3, cfg.vocab_size, (2, 40))
+        loaded.train()  # the default mode right after construction/loading
+        loaded(x, compute_mtp=False)
+        for layer in loaded.cortex.layers:
+            self.assertTrue(
+                torch.allclose(layer.moe.expert_gate_b, fitted),
+                "a loaded checkpoint re-calibrated its thresholds on the first batch",
+            )
+
+        # A fresh (untrained) model must also stay put in eval mode: calibration is a
+        # training-time initialisation, not something a chat/bench pass triggers.
+        fresh_cfg = HuesV2Config.from_dict(cfg.to_dict())
+        torch.manual_seed(1)
+        fresh = HuesV2Model(fresh_cfg)
+        self.assertTrue(fresh.cortex.layers[0].moe._needs_calibration)
+        before = fresh.cortex.layers[0].moe.expert_gate_b.clone()
+        fresh.eval()
+        fresh(x, compute_mtp=False)
+        self.assertTrue(torch.allclose(fresh.cortex.layers[0].moe.expert_gate_b, before))
+        self.assertTrue(fresh.cortex.layers[0].moe._needs_calibration)
+
 
 if __name__ == "__main__":
     unittest.main()

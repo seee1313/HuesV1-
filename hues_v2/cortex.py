@@ -231,6 +231,7 @@ class HuesV2Cortex(nn.Module):
         self.mtp_combine = nn.Linear(cfg.d_cortex * 2, cfg.d_cortex, bias=False)
         # Per-layer routing counts collected until apply_pending_bias_update() runs.
         self._pending_counts: list[torch.Tensor | None] | None = None
+        self._pending_tokens = 0
 
     def init_titans_states(self) -> dict[int, TitansState]:
         states: dict[int, TitansState] = {}
@@ -337,9 +338,14 @@ class HuesV2Cortex(nn.Module):
         # gradient accumulation / micro-batching equivalence. Per-layer counts are
         # accumulated across all micro-batches of one step by
         # begin_bias_window() -> apply_pending_bias_update().
-        if not update_moe_bias:
-            self._pending_counts = None
-        if self._pending_counts is not None:
+        # Only forwards that belong to an open deferred-update window contribute. Clearing the
+        # window on `update_moe_bias=False` used to erase the accumulator that
+        # begin_bias_window() had just opened, so the trainer's every apply_pending_bias_update()
+        # was a no-op: neither `expert_bias` (2.0) nor `expert_gate_b` (2.1) ever moved during
+        # real training, while bench_routing.py (which calls the model directly) showed a working
+        # controller. Eval/chat/generate forwards simply do not accumulate now.
+        accumulate = bool(update_moe_bias) and self._pending_counts is not None
+        if accumulate:
             # Counted ONCE per forward, not per layer: the controller turns routing counts
             # into per-expert admission rates, so the denominator must be the token count,
             # not tokens x layers.
@@ -414,7 +420,7 @@ class HuesV2Cortex(nn.Module):
                 next_titans[idx] = nt_state
             loads.append(counts)
             entropies.append(ent)
-            if self._pending_counts is not None:
+            if accumulate:
                 prev = self._pending_counts[idx]
                 det = counts.detach()
                 self._pending_counts[idx] = det if prev is None else prev + det

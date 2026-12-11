@@ -276,7 +276,11 @@ class DeepSeekMoELayer(nn.Module):
         prior_shift = self._tag_shift(tag_prior, bsz, seq_len, device)
         z = logits if prior_shift is None else logits + prior_shift
 
-        if self._needs_calibration:
+        # Calibration is an initialisation step for *training*. A freshly loaded checkpoint
+        # carries its own fitted thresholds, and an eval/chat pass must never overwrite them
+        # with values re-fitted on one prompt batch (that made identical prompts route
+        # differently after every reload).
+        if self._needs_calibration and self.training:
             self.calibrate_thresholds(z.detach())
 
         if self.routing == ROUTING_TOPK:

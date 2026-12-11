@@ -482,9 +482,11 @@ class HuesV2Trainer:
                 pad_id=self.pad_id,
                 stem_loops=self.cfg.stem_loops,
                 update_titans=False,
-                # Update the router bias once per optimizer step (after backward), never
-                # inside a micro-batch: that is what makes accumulation equivalence exact.
-                update_moe_bias=update_moe_bias and not self._defer_moe_bias,
+                # Accumulate routing counts into the window begin_bias_window() opened, so the
+                # single post-backward apply_pending_bias_update() is what moves the router
+                # bias/controller. (This used to be `and not self._defer_moe_bias`, i.e. always
+                # False, which made every load-balancing update in real training a silent no-op.)
+                update_moe_bias=update_moe_bias,
                 compute_mtp=compute_mtp,
                 grad_accum=self._meta_accum,
             )
