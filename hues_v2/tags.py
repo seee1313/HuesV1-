@@ -1,7 +1,13 @@
 """Interpretable Brainstem intent/domain tags and automatic anchor tag extraction."""
 
+from __future__ import annotations
+
 import re
-import torch
+
+try:
+    import torch
+except ModuleNotFoundError:  # Tag inference remains usable in data-preparation-only installs.
+    torch = None
 
 
 CORE_TAGS: tuple[str, ...] = (
@@ -91,6 +97,8 @@ def tags_to_multihot(
     num_tags: int,
     device: torch.device | None = None,
 ) -> torch.Tensor:
+    if torch is None:
+        raise ModuleNotFoundError("PyTorch is required to create tag tensors")
     vec = torch.zeros(num_tags, dtype=torch.float32, device=device)
     for tid in tag_ids:
         if 0 <= tid < num_tags:
@@ -104,6 +112,8 @@ def format_top_tags(
     threshold: float = 0.35,
     anchor_only: bool = False,
 ) -> list[tuple[str, float]]:
+    if torch is None:
+        raise ModuleNotFoundError("PyTorch is required to format tensor tag probabilities")
     probs = tag_probs.detach().float().flatten()
     if anchor_only:
         probs = probs[: len(CORE_TAGS)]

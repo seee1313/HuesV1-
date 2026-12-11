@@ -1,91 +1,77 @@
-"""HuesV2: Associative Brainstem + Sparse MoE/Engram/Titans Cortex + MTP Speculative Decoding."""
+"""HuesV2 public API.
 
-from .apollo import ApolloOptimizer, clip_grad_norm_safe
-from .baseline import BaselineConfig, BaselineGPT, load_any_checkpoint
-from .benchmark import (
-    evaluate_model_benchmarks,
-    format_benchmark_comparison,
-    get_benchmark_forbidden_texts,
-    run_ru_grammar_benchmark,
-    run_rust_coding_benchmark,
-)
-from .chat import HuesV2ChatSession, run_interactive_chat
-from .config import HuesV2Config
-from .cortex import CortexOutput, DeepSeekMoELayer, HuesV2Cortex, HuesV2CortexLayer
-from .data_huesos import CorpusChunk, build_huesos_qa_chunks, collect_huesos_corpus
-from .datasets import (
-    BUILTIN_RU_DOCS,
-    BUILTIN_RUST_DOCS,
-    build_balanced_dataset,
-    dedup_repeated_lines,
-    fetch_hf_corpus,
-    fetch_rust_github_repo,
-    fetch_wikipedia_ru,
-)
-from .engram import EngramMemory
-from .model import HuesV2Model
-from .moe import ROUTING_MODES, ROUTING_THRESHOLD, ROUTING_TOPK
-from .sleep import EpisodeArchive, SleepConsolidator, SleepReport
-from .stem import HuesV2Brainstem, StemOutput
-from .tags import CORE_TAGS, format_top_tags, infer_tags_from_text, tags_to_multihot
-from .titans import TitansLTM, TitansState
-from .tokenizer import ByteBPETokenizer
-from .trainer import (
-    HuesV2Trainer,
-    TrainConfig,
-    load_training_samples,
-    pack_training_samples,
-    resolve_device,
-)
+The tokenizer, corpus utilities, and tag inference are useful without PyTorch, so
+model-facing exports are imported lazily. This also keeps ``import hues_v2``
+lightweight for tooling that only needs those pure-Python utilities.
+"""
 
-__all__ = [
-    "ApolloOptimizer",
-    "BUILTIN_RU_DOCS",
-    "BUILTIN_RUST_DOCS",
-    "BaselineConfig",
-    "BaselineGPT",
-    "ByteBPETokenizer",
-    "CORE_TAGS",
-    "CorpusChunk",
-    "CortexOutput",
-    "DeepSeekMoELayer",
-    "EngramMemory",
-    "EpisodeArchive",
-    "HuesV2Brainstem",
-    "HuesV2ChatSession",
-    "HuesV2Config",
-    "HuesV2Cortex",
-    "HuesV2CortexLayer",
-    "HuesV2Model",
-    "HuesV2Trainer",
-    "ROUTING_MODES",
-    "ROUTING_THRESHOLD",
-    "ROUTING_TOPK",
-    "SleepConsolidator",
-    "SleepReport",
-    "StemOutput",
-    "TitansLTM",
-    "TitansState",
-    "TrainConfig",
-    "build_balanced_dataset",
-    "build_huesos_qa_chunks",
-    "clip_grad_norm_safe",
-    "collect_huesos_corpus",
-    "dedup_repeated_lines",
-    "evaluate_model_benchmarks",
-    "fetch_hf_corpus",
-    "fetch_rust_github_repo",
-    "fetch_wikipedia_ru",
-    "format_benchmark_comparison",
-    "format_top_tags",
-    "get_benchmark_forbidden_texts",
-    "infer_tags_from_text",
-    "load_any_checkpoint",
-    "load_training_samples",
-    "pack_training_samples",
-    "resolve_device",
-    "run_interactive_chat",
-    "run_ru_grammar_benchmark",
-    "run_rust_coding_benchmark",
-    "tags_to_multihot",
-]
+from importlib import import_module
+
+
+_EXPORTS: dict[str, str] = {
+    "ApolloOptimizer": ".apollo",
+    "clip_grad_norm_safe": ".apollo",
+    "BaselineConfig": ".baseline",
+    "BaselineGPT": ".baseline",
+    "load_any_checkpoint": ".baseline",
+    "evaluate_model_benchmarks": ".benchmark",
+    "format_benchmark_comparison": ".benchmark",
+    "get_benchmark_forbidden_texts": ".benchmark",
+    "run_ru_grammar_benchmark": ".benchmark",
+    "run_rust_coding_benchmark": ".benchmark",
+    "HuesV2ChatSession": ".chat",
+    "run_interactive_chat": ".chat",
+    "HuesV2Config": ".config",
+    "CortexOutput": ".cortex",
+    "DeepSeekMoELayer": ".cortex",
+    "HuesV2Cortex": ".cortex",
+    "HuesV2CortexLayer": ".cortex",
+    "CorpusChunk": ".data_huesos",
+    "build_huesos_qa_chunks": ".data_huesos",
+    "collect_huesos_corpus": ".data_huesos",
+    "BUILTIN_RU_DOCS": ".datasets",
+    "BUILTIN_RUST_DOCS": ".datasets",
+    "build_balanced_dataset": ".datasets",
+    "dedup_repeated_lines": ".datasets",
+    "fetch_hf_corpus": ".datasets",
+    "fetch_rust_github_repo": ".datasets",
+    "fetch_wikipedia_ru": ".datasets",
+    "EngramMemory": ".engram",
+    "HuesV2Model": ".model",
+    "ROUTING_MODES": ".moe",
+    "ROUTING_THRESHOLD": ".moe",
+    "ROUTING_TOPK": ".moe",
+    "EpisodeArchive": ".sleep",
+    "SleepConsolidator": ".sleep",
+    "SleepReport": ".sleep",
+    "HuesV2Brainstem": ".stem",
+    "StemOutput": ".stem",
+    "CORE_TAGS": ".tags",
+    "format_top_tags": ".tags",
+    "infer_tags_from_text": ".tags",
+    "tags_to_multihot": ".tags",
+    "TitansLTM": ".titans",
+    "TitansState": ".titans",
+    "ByteBPETokenizer": ".tokenizer",
+    "HuesV2Trainer": ".trainer",
+    "TrainConfig": ".trainer",
+    "load_training_samples": ".trainer",
+    "pack_training_samples": ".trainer",
+    "resolve_device": ".trainer",
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str):
+    """Load public objects on first access, keeping utility imports torch-free."""
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

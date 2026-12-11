@@ -181,6 +181,17 @@ class DeepSeekMoELayer(nn.Module):
             admitted = admitted & bounded
         return admitted
 
+    @staticmethod
+    def _masked_softmax(z: torch.Tensor, admitted: torch.Tensor) -> torch.Tensor:
+        """Softmax on admitted experts, returning zeros for rows with no admission."""
+        has_admission = admitted.any(dim=-1, keepdim=True)
+        z_masked = z.masked_fill(~admitted, float("-inf"))
+        # Softmax([-inf, ...]) is NaN for an uncovered token. Give those rows finite dummy
+        # logits for the softmax itself, then zero them out; they produce no routed pairs.
+        z_masked = torch.where(has_admission, z_masked, torch.zeros_like(z_masked))
+        probs = torch.softmax(z_masked, dim=-1)
+        return probs.masked_fill(~has_admission, 0.0)
+
     @torch.no_grad()
     def calibrate_thresholds(self, z: torch.Tensor) -> None:
         """Fit `b_e` once so the first batch runs at `target_experts_per_token`.
@@ -354,8 +365,7 @@ class DeepSeekMoELayer(nn.Module):
         # Weights: softmax over the admitted experts only. Gradients flow into `router` and
         # `tag_prior_proj` through these weights; a rejected expert contributes nothing to
         # this token (its revival is the controller's job, not the gradient's).
-        z_masked = z.masked_fill(~admitted, float("-inf"))
-        top_w = torch.softmax(z_masked, dim=-1)
+        top_w = self._masked_softmax(z, admitted)
         sel_tok, sel_e = admitted.nonzero(as_tuple=True)
         weights = top_w[sel_tok, sel_e]
 
