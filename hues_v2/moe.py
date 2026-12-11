@@ -60,7 +60,11 @@ from .layers import SwiGLU
 # Admission modes.
 ROUTING_TOPK = "topk_softmax"  # HuesV2.0 behaviour, state-dict and numerically compatible
 ROUTING_THRESHOLD = "sigmoid_threshold"  # HuesV2.1 "фейсконтроль"
-ROUTING_MODES = (ROUTING_TOPK, ROUTING_THRESHOLD)
+# HuesV2.2: nucleus / top-p routing - take experts in decreasing router weight until their
+# cumulative mass reaches `top_p` ("Harder Task Needs More Experts", ACL 2024). No controller,
+# no calibration: the number of experts is read off the router's own confidence per token.
+ROUTING_TOPP = "top_p"
+ROUTING_MODES = (ROUTING_TOPK, ROUTING_THRESHOLD, ROUTING_TOPP)
 
 # Buffers introduced by HuesV2.1. A pre-2.1 checkpoint cannot contain them; the loader treats
 # exactly these as "initialise from config" instead of "corrupt checkpoint".
@@ -106,6 +110,7 @@ class DeepSeekMoELayer(nn.Module):
         cover_floor: bool = False,
         difficulty_gate: bool = False,
         difficulty_scale: float = 2.0,
+        top_p: float = 0.4,
     ) -> None:
         super().__init__()
         if routing not in ROUTING_MODES:
@@ -141,17 +146,24 @@ class DeepSeekMoELayer(nn.Module):
         # like the plain threshold router; the `b_e` controller still owns the average budget.
         self.difficulty_gate = bool(difficulty_gate)
         self.difficulty_scale = float(difficulty_scale)
+        self.top_p = float(top_p)
         self.difficulty_proj: nn.Module | None = None
         if self.difficulty_gate:
-            d_hidden = max(8, d_model // 8)
-            self.difficulty_proj = nn.Sequential(
-                nn.Linear(d_model, d_hidden),
-                nn.SiLU(),
-                nn.Linear(d_hidden, 1),
-            )
-            # Zero init => tanh(0) == 0 => bit-identical to the router without the gate.
-            nn.init.zeros_(self.difficulty_proj[-1].weight)
-            nn.init.zeros_(self.difficulty_proj[-1].bias)
+            # A single linear head, `d = sigmoid(w . h + b) in (0, 1)`, initialised at exactly
+            # 0.5 (zero weights) so a fresh model routes like the plain threshold router.
+            # It is NOT trained through the admission mask (that variant was measured to cost
+            # ~27 val_ppl and taught nothing); it is regressed onto the router's own normalised
+            # entropy, the "auxiliary difficulty loss" of MoxE (arXiv 2505.01459):
+            #     L_d = MSE(d_t, H_norm(p_t)),  H_norm in [0, 1]
+            # i.e. the head learns "how unsure is the router about this token", which is the
+            # published per-token difficulty signal.
+            self.difficulty_proj = nn.Linear(d_model, 1)
+            nn.init.zeros_(self.difficulty_proj.weight)
+            nn.init.zeros_(self.difficulty_proj.bias)
+        # Auxiliary losses produced by this layer for the current forward (unweighted scalars;
+        # the trainer owns the coefficients).
+        self.aux_difficulty_loss: torch.Tensor | None = None
+        self.aux_entropy: torch.Tensor | None = None
 
         self.shared_expert = SwiGLU(d_model, shared_d_ff)
         self.experts = nn.ModuleList(
@@ -334,12 +346,27 @@ class DeepSeekMoELayer(nn.Module):
         prior_shift = self._tag_shift(tag_prior, bsz, seq_len, device)
         z = logits if prior_shift is None else logits + prior_shift
 
-        # Optional per-token difficulty ("консилиум"): one scalar per token, bounded to (-1, 1)
-        # so the shift can never run away, and computed from that token alone so prefill and
-        # single-token decode agree. Zero-initialised, hence neutral on a fresh model.
+        # Router confidence = the published per-token difficulty signal: normalised entropy of
+        # the dense softmax in [0, 1] (0 = one expert dominates, 1 = uniform).
+        probs_dense = torch.softmax(z, dim=-1)
+        entropy_norm = -(
+            probs_dense * probs_dense.clamp_min(1e-9).log()
+        ).sum(dim=-1, keepdim=True) / math.log(max(2, self.n_experts))
+
         difficulty: torch.Tensor | None = None
+        self.aux_difficulty_loss = None
+        self.aux_entropy = None
         if self.difficulty_proj is not None:
-            difficulty = torch.tanh(self.difficulty_proj(x_flat)).to(z.dtype)
+            # d in (0, 1), 0.5 at init; the shift lowers every threshold for a token the router
+            # is unsure about, so the "консилиум" grows exactly where the model hesitates.
+            d = torch.sigmoid(self.difficulty_proj(x_flat)).to(z.dtype)
+            difficulty = (2.0 * self.difficulty_scale) * (d - 0.5)
+            if self.training:
+                self.aux_difficulty_loss = F.mse_loss(d, entropy_norm.detach())
+        if self.routing == ROUTING_TOPP and self.training:
+            # Optional "dynamic loss" of MoE-Dynamic: penalise a flat router, so a token cannot
+            # buy extra experts just by being uniformly unsure of everything.
+            self.aux_entropy = entropy_norm.mean()
 
         # Calibration is an initialisation step for *training*. A freshly loaded checkpoint
         # carries its own fitted thresholds, and an eval/chat pass must never overwrite them
@@ -350,6 +377,8 @@ class DeepSeekMoELayer(nn.Module):
 
         if self.routing == ROUTING_TOPK:
             counts, tok_idx, exp_idx, weights = self._route_topk(z, logits, bias_override)
+        elif self.routing == ROUTING_TOPP:
+            counts, tok_idx, exp_idx, weights = self._route_topp(probs_dense)
         else:
             counts, tok_idx, exp_idx, weights = self._route_threshold(
                 z, bias_override, difficulty
@@ -436,7 +465,7 @@ class DeepSeekMoELayer(nn.Module):
         if difficulty is not None:
             # "Консилиум" on hard tokens: one shared shift lowers every expert's bar for this
             # token, so the panel grows exactly where the model needs capacity.
-            b_eff = b_eff - self.difficulty_scale * difficulty
+            b_eff = b_eff - difficulty
         s = torch.sigmoid(z - b_eff)
         admitted = self._mask_from_scores(s)
         self.last_token_coverage = admitted.any(dim=-1).float().mean().detach()
@@ -446,18 +475,42 @@ class DeepSeekMoELayer(nn.Module):
         # `tag_prior_proj` through these weights; a rejected expert contributes nothing to
         # this token (its revival is the controller's job, not the gradient's).
         top_w = self._masked_softmax(z, admitted)
-        if difficulty is not None and self.difficulty_scale != 0.0:
-            # Straight-through on the admission score: forward the binary mask (sparse
-            # compute, exactly as before), backward `d/ds`. Without it the difficulty head
-            # receives no gradient at all, because `b_eff` deliberately does not enter the
-            # mixing weights.
-            st = admitted.to(z.dtype) + s - s.detach()
-            top_w = top_w * st
         sel_tok, sel_e = admitted.nonzero(as_tuple=True)
         weights = top_w[sel_tok, sel_e]
 
         counts = torch.bincount(sel_e, minlength=self.n_experts).float()
         return counts, sel_tok, sel_e, weights
+
+    def _route_topp(
+        self, probs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Nucleus routing: smallest set of experts whose cumulative mass reaches `top_p`.
+
+        "Harder Task Needs More Experts" (arXiv 2403.07652, ACL 2024) in its simplest form:
+        a confident token needs one expert, an ambiguous one needs several, and the count is
+        read per token from the router distribution itself - no controller, no calibration, no
+        batch statistics, so prefill and single-token decode decide identically. `gate_k_max`
+        still bounds the pathological tail.
+        """
+        n_tokens = probs.shape[0]
+        sorted_p, order = torch.sort(probs, dim=-1, descending=True)
+        cum = torch.cumsum(sorted_p, dim=-1)
+        # First index where the cumulative mass reaches top_p, i.e. how many experts to keep.
+        k = (cum < self.top_p).sum(dim=-1) + 1
+        k = k.clamp(min=1, max=min(self.gate_k_max, self.n_experts))
+
+        ranks = torch.arange(probs.shape[-1], device=probs.device).unsqueeze(0)
+        keep_sorted = ranks < k.unsqueeze(-1)
+        mask = torch.zeros_like(keep_sorted)
+        mask.scatter_(1, order, keep_sorted)
+
+        weights_dense = probs * mask.to(probs.dtype)
+        weights_dense = weights_dense / weights_dense.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+        sel_tok, sel_e = mask.nonzero(as_tuple=True)
+        counts = torch.bincount(sel_e, minlength=self.n_experts).float()
+        self.last_experts_per_token = counts.sum().float() / float(n_tokens)
+        self.last_token_coverage = counts.new_tensor(1.0)
+        return counts, sel_tok, sel_e, weights_dense[sel_tok, sel_e]
 
     def _run_experts(
         self,
@@ -517,6 +570,9 @@ class DeepSeekMoELayer(nn.Module):
         `counts` must be summed over ALL micro-batches of the optimizer step, so the move is
         identical whether a step ran as one pass or as N accumulated ones.
         """
+        if self.routing == ROUTING_TOPP:
+            # Nucleus routing has no threshold to control: the count is read off the router.
+            return
         counts = counts.float()
         total = counts.sum()
         if self.routing == ROUTING_THRESHOLD:
@@ -639,4 +695,7 @@ def active_experts_per_token(layer: "DeepSeekMoELayer") -> float:
     """Expected experts executed per token, for the parameter/FLOPs report."""
     if layer.routing == ROUTING_THRESHOLD:
         return float(layer.target_experts_per_token)
+    if layer.routing == ROUTING_TOPP:
+        # Nominal value for the parameter report; the real count is per token.
+        return float(layer.top_k)
     return float(layer.top_k)

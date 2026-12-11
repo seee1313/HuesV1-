@@ -75,6 +75,15 @@ class HuesV2Config:
     # trained without it routes exactly as before.
     moe_gate_difficulty: bool = False
     moe_difficulty_scale: float = 2.0
+    # HuesV2.2 nucleus routing (`moe_routing="top_p"`): keep experts until their cumulative
+    # router mass reaches `moe_top_p` ("Harder Task Needs More Experts", ACL 2024).
+    moe_top_p: float = 0.4
+    # "Dynamic loss" of the same paper: penalise a flat router so extra experts cannot be
+    # bought by being uniformly unsure. Coefficient on the normalised entropy.
+    moe_dynamic_loss_weight: float = 0.0
+    # MoxE-style auxiliary difficulty loss: MSE(d_t, normalized router entropy). Trains the
+    # difficulty head without ever routing gradient through the admission mask.
+    moe_difficulty_loss_weight: float = 0.05
 
     # Conditional Memory (Engram)
     engram_layers: tuple[int, ...] = (2, 7)
@@ -120,10 +129,13 @@ class HuesV2Config:
             raise ValueError("cortex_heads must be divisible by cortex_kv_heads")
         if self.cortex_top_k < 1 or self.cortex_top_k > self.cortex_n_experts:
             raise ValueError("cortex_top_k must satisfy 1 <= top_k <= cortex_n_experts")
-        if self.moe_routing not in ("topk_softmax", "sigmoid_threshold"):
+        if self.moe_routing not in ("topk_softmax", "sigmoid_threshold", "top_p"):
             raise ValueError(
-                "moe_routing must be 'topk_softmax' (HuesV2.0) or 'sigmoid_threshold' (2.1)"
+                "moe_routing must be 'topk_softmax' (2.0), 'sigmoid_threshold' (2.1) "
+                "or 'top_p' (2.2)"
             )
+        if not 0.0 < self.moe_top_p <= 1.0:
+            raise ValueError("moe_top_p must be in (0, 1]")
         if not 1.0 <= self.moe_target_experts <= float(self.cortex_n_experts):
             raise ValueError("moe_target_experts must be within [1, cortex_n_experts]")
         if not 1 <= self.moe_gate_k_max <= self.cortex_n_experts:

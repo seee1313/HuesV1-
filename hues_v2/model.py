@@ -180,6 +180,16 @@ class HuesV2Model(nn.Module):
 
             ponder = stem_out.ponder_loss.float() if stem_out.ponder_loss is not None else 0.0
             total_loss = cortex_loss + 0.25 * mtp_loss + 0.20 * tag_loss + 0.01 * ponder
+            # Auxiliary heads live here, not inside the router forward, so a coefficient of 0
+            # is exactly the previous behaviour.
+            if cortex_out.moe_entropy_aux is not None:
+                w = float(getattr(self.cfg, "moe_dynamic_loss_weight", 0.0) or 0.0)
+                if w:
+                    total_loss = total_loss + w * cortex_out.moe_entropy_aux
+            if cortex_out.moe_difficulty_aux is not None:
+                w = float(getattr(self.cfg, "moe_difficulty_loss_weight", 0.0) or 0.0)
+                if w:
+                    total_loss = total_loss + w * cortex_out.moe_difficulty_aux
 
             result["loss"] = total_loss
             result["cortex_loss"] = cortex_loss

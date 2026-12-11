@@ -320,6 +320,9 @@ def cmd_train(args: argparse.Namespace) -> None:
     cfg.moe_gate_cover_floor = bool(args.gate_cover_floor)
     cfg.moe_gate_difficulty = bool(getattr(args, "gate_difficulty", False))
     cfg.moe_difficulty_scale = float(getattr(args, "difficulty_scale", 2.0))
+    cfg.moe_top_p = float(getattr(args, "top_p", 0.4))
+    cfg.moe_dynamic_loss_weight = float(getattr(args, "dynamic_loss", 0.0))
+    cfg.moe_difficulty_loss_weight = float(getattr(args, "difficulty_loss_weight", 0.05))
     if getattr(args, "loss_chunk", -1) is not None and args.loss_chunk >= 0:
         cfg.loss_chunk_tokens = int(args.loss_chunk)
     if args.no_engram_sparse:
@@ -832,7 +835,7 @@ def main(argv: list[str] | None = None) -> None:
     p_train.add_argument("--grad-checkpoint", action="store_true")
     p_train.add_argument(
         "--routing",
-        choices=["topk_softmax", "sigmoid_threshold"],
+        choices=["topk_softmax", "sigmoid_threshold", "top_p"],
         default="topk_softmax",
         help="MoE routing: 'topk_softmax' = HuesV2.0 (fixed k experts, default), "
         "'sigmoid_threshold' = HuesV2.1 per-expert gate (variable experts per token)",
@@ -866,6 +869,26 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         default=0.3,
         help="HuesV2.1 only: threshold controller gain (logit units per step, on the smoothed rate)",
+    )
+    p_train.add_argument(
+        "--top-p",
+        type=float,
+        default=0.4,
+        help="--routing top_p only: keep experts until their cumulative router mass reaches p "
+        "(0.4 = the ACL'24 'Harder Task Needs More Experts' default)",
+    )
+    p_train.add_argument(
+        "--dynamic-loss",
+        type=float,
+        default=0.0,
+        help="--routing top_p only: coefficient of the router-entropy penalty (paper's dynamic "
+        "loss); prevents buying extra experts with a flat router",
+    )
+    p_train.add_argument(
+        "--difficulty-loss-weight",
+        type=float,
+        default=0.05,
+        help="--gate-difficulty only: coefficient of MSE(difficulty head, router entropy)",
     )
     p_train.add_argument(
         "--gate-weight-mode",
