@@ -23,6 +23,9 @@ class CortexOutput:
     expert_loads: list[torch.Tensor] | None = None
     router_entropy: float = 0.0
     router_entropy_t: torch.Tensor | None = None
+    # Unweighted auxiliary scalars from the MoE layers (the trainer owns the coefficients).
+    moe_entropy_aux: torch.Tensor | None = None
+    moe_difficulty_aux: torch.Tensor | None = None
 
 
 def apply_decoding_penalties(
@@ -129,6 +132,7 @@ class HuesV2CortexLayer(nn.Module):
             cover_floor=cfg.moe_gate_cover_floor,
             difficulty_gate=cfg.moe_gate_difficulty,
             difficulty_scale=cfg.moe_difficulty_scale,
+            top_p=cfg.moe_top_p,
         )
 
     def forward(
@@ -333,6 +337,8 @@ class HuesV2Cortex(nn.Module):
         next_titans: dict[int, TitansState] = {}
         loads: list[torch.Tensor] = []
         entropies: list[torch.Tensor] = []
+        moe_entropy_aux: torch.Tensor | None = None
+        moe_difficulty_aux: torch.Tensor | None = None
         # Tokens processed by this forward. In threshold mode the controller converts its
         # accumulated routing counts into per-expert admission rates, and that needs the
         # denominator.
@@ -424,6 +430,14 @@ class HuesV2Cortex(nn.Module):
                 next_titans[idx] = nt_state
             loads.append(counts)
             entropies.append(ent)
+            if layer.moe.aux_entropy is not None:
+                ent_aux = layer.moe.aux_entropy
+                moe_entropy_aux = ent_aux if moe_entropy_aux is None else moe_entropy_aux + ent_aux
+            if layer.moe.aux_difficulty_loss is not None:
+                dif_aux = layer.moe.aux_difficulty_loss
+                moe_difficulty_aux = (
+                    dif_aux if moe_difficulty_aux is None else moe_difficulty_aux + dif_aux
+                )
             if accumulate:
                 prev = self._pending_counts[idx]
                 det = counts.detach()
@@ -481,6 +495,8 @@ class HuesV2Cortex(nn.Module):
             expert_loads=loads,
             router_entropy=mean_entropy,
             router_entropy_t=mean_entropy_t,
+            moe_entropy_aux=moe_entropy_aux,
+            moe_difficulty_aux=moe_difficulty_aux,
         )
 
     def begin_bias_window(self, calibrate: bool = False) -> None:

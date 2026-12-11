@@ -1486,13 +1486,13 @@ class HuesV2ModelTests(unittest.TestCase):
             self.assertIsNone(model.cortex._pending_counts)
             self.assertEqual(int(model.cortex._pending_tokens), 0)
 
-    def test_v21_difficulty_head_is_neutral_at_init_and_moves_capacity(self):
-        """The per-token difficulty head must start neutral, receive gradient, and shift ept.
+    def test_v21_difficulty_head_is_neutral_at_init_and_learns_router_entropy(self):
+        """The per-token difficulty head starts neutral and is trained on router entropy.
 
-        Measured A/B (small, 250 steps, real text): with the head on, val_ppl 448.3 -> 475.1 and
-        the expert count did *not* become difficulty-correlated (corr(ept, CE) -0.099 -> -0.112,
-        ept on hard tokens 1.83 vs 2.12 on easy ones). That is why the flag ships off by default;
-        the tests below only pin the mechanics, not the (negative) quality claim.
+        The straight-through-through-the-mask variant was measured to cost ~27 val_ppl and did
+        not make the expert count difficulty-correlated, so the head is instead regressed onto
+        the router's normalised entropy (the auxiliary difficulty loss of MoxE, arXiv 2505.01459):
+        `L_d = MSE(sigmoid(head(x)), H_norm(softmax(z)))`. The mask never carries its gradient.
         """
         import copy
 
@@ -1514,8 +1514,7 @@ class HuesV2ModelTests(unittest.TestCase):
         torch.manual_seed(0)
         plain = DeepSeekMoELayer(difficulty_gate=False, **kwargs)
         gated = DeepSeekMoELayer(difficulty_gate=True, difficulty_scale=2.0, **kwargs)
-        state = copy.deepcopy(plain.state_dict())
-        gated.load_state_dict(state, strict=False)
+        gated.load_state_dict(copy.deepcopy(plain.state_dict()), strict=False)
         for layer in (plain, gated):
             layer._needs_calibration = False
 
@@ -1523,24 +1522,26 @@ class HuesV2ModelTests(unittest.TestCase):
         tags = torch.rand(3, 20, 8)
         out_p, counts_p, _ = plain(x, tag_prior=tags)
         out_g, counts_g, _ = gated(x, tag_prior=tags)
-        # Zero init => tanh(0) == 0 => identical routing (float noise only from the multiply).
+        # sigmoid(0) == 0.5 => zero shift => identical routing.
         self.assertTrue(torch.allclose(out_p, out_g, atol=1e-6))
         self.assertTrue(torch.equal(counts_p, counts_g))
 
-        gated.zero_grad(set_to_none=True)
+        # Training the head: the auxiliary loss must exist and must produce gradient.
+        gated.train()
         out, _, _ = gated(x, tag_prior=tags)
-        (out * torch.randn_like(out)).sum().backward()
-        head_grad = gated.difficulty_proj[-1].weight.grad
-        self.assertIsNotNone(head_grad)
-        self.assertGreater(float(head_grad.abs().sum()), 0.0)
+        self.assertIsNotNone(gated.aux_difficulty_loss)
+        out.square().mean().add(gated.aux_difficulty_loss).backward()
+        grad = gated.difficulty_proj.weight.grad
+        self.assertIsNotNone(grad)
+        self.assertGreater(float(grad.abs().sum()), 0.0)
 
         # A saturated head must actually change how many experts run for a token.
         with torch.no_grad():
-            gated.difficulty_proj[-1].bias.fill_(1.5)
-            _, counts_more, _ = gated(x, tag_prior=tags)
+            gated.difficulty_proj.bias.fill_(3.0)
+            gated(x, tag_prior=tags)
             ept_more = float(gated.last_experts_per_token)
-            gated.difficulty_proj[-1].bias.fill_(-1.5)
-            _, counts_fewer, _ = gated(x, tag_prior=tags)
+            gated.difficulty_proj.bias.fill_(-3.0)
+            gated(x, tag_prior=tags)
             ept_fewer = float(gated.last_experts_per_token)
         self.assertGreater(ept_more, ept_fewer + 0.5)
 
@@ -1563,8 +1564,54 @@ class HuesV2ModelTests(unittest.TestCase):
                 if ".difficulty_proj." in key:
                     payload["model_state"].pop(key)
             torch.save(payload, path)
-            loaded, _ = HuesV2Model.load_checkpoint(path)  # must not raise
+            loaded, _ = HuesV2Model.load_checkpoint(path)
         self.assertIsNotNone(loaded.cortex.layers[0].moe.difficulty_proj)
+
+    def test_v22_top_p_routing_semantics(self):
+        """Nucleus routing: per-token expert count follows the router's own cumulative mass."""
+        import torch
+
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_TOPP
+
+        torch.manual_seed(0)
+        layer = DeepSeekMoELayer(
+            d_model=16,
+            shared_d_ff=8,
+            n_experts=8,
+            expert_d_ff=8,
+            num_tags=4,
+            routing=ROUTING_TOPP,
+            gate_k_max=4,
+            top_p=0.7,
+        )
+        # A peaked row needs one expert, a flat row needs several (capped by gate_k_max).
+        z = torch.tensor([[6.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+                          [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        probs = torch.softmax(z, dim=-1)
+        counts, tok, exp, weights = layer._route_topp(probs)
+        per_row = torch.bincount(tok, minlength=2)
+        self.assertEqual(int(per_row[0]), 1)          # confident token
+        self.assertEqual(int(per_row[1]), 4)          # ambiguous token, bounded by gate_k_max
+        self.assertEqual(int(counts.sum()), 5)
+        # Weights are renormalised over the admitted set: a lone expert gets all the mass.
+        self.assertAlmostEqual(float(weights[0]), 1.0, places=6)
+        self.assertAlmostEqual(float(weights[1:].sum()), 1.0, places=6)
+        # ... and the flat row's mass is spread evenly over its four experts.
+        self.assertTrue(torch.allclose(weights[1:], torch.full((4,), 0.25), atol=1e-6))
+
+        x = torch.randn(2, 12, 16)
+        out, counts, _ = layer(x)
+        self.assertEqual(tuple(out.shape), (2, 12, 16))
+        ept = float(layer.last_experts_per_token)
+        self.assertGreaterEqual(ept, 1.0)
+        self.assertLessEqual(ept, float(layer.gate_k_max))
+        # No controller/calibration state may leak into nucleus routing.
+        self.assertIsNone(layer.update_load_balance_bias(counts))
+
+        # Per-token decision: rows routed alone must match the batch result.
+        batch_out, _, _ = layer(x)
+        rows = torch.cat([layer(x[i : i + 1])[0] for i in range(2)], dim=0)
+        self.assertTrue(torch.allclose(batch_out, rows, atol=1e-6))
 
     def test_router_lr_scale_moves_router_into_its_own_group(self):
         """The threshold router can be trained slower than the experts, without duplicate params."""
