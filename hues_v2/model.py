@@ -742,7 +742,12 @@ class HuesV2Model(nn.Module):
         mine = model.state_dict()
         missing = [k for k in mine if k not in state]
         unexpected = [k for k in state if k not in mine]
-        bad_missing = [k for k in missing if not k.endswith(NEW_ROUTER_BUFFERS)]
+        # `difficulty_proj` is an optional HuesV2.1 head, zero-initialised: a checkpoint that
+        # predates it must still load (the head then stays neutral instead of breaking routing).
+        optional_prefixes = tuple(NEW_ROUTER_BUFFERS) + (".difficulty_proj.",)
+        bad_missing = [
+            k for k in missing if not any(k.endswith(p) or p in k for p in optional_prefixes)
+        ]
         if bad_missing or unexpected:
             raise RuntimeError(
                 "checkpoint does not match the model: "

@@ -1486,6 +1486,86 @@ class HuesV2ModelTests(unittest.TestCase):
             self.assertIsNone(model.cortex._pending_counts)
             self.assertEqual(int(model.cortex._pending_tokens), 0)
 
+    def test_v21_difficulty_head_is_neutral_at_init_and_moves_capacity(self):
+        """The per-token difficulty head must start neutral, receive gradient, and shift ept.
+
+        Measured A/B (small, 250 steps, real text): with the head on, val_ppl 448.3 -> 475.1 and
+        the expert count did *not* become difficulty-correlated (corr(ept, CE) -0.099 -> -0.112,
+        ept on hard tokens 1.83 vs 2.12 on easy ones). That is why the flag ships off by default;
+        the tests below only pin the mechanics, not the (negative) quality claim.
+        """
+        import copy
+
+        import torch
+
+        from hues_v2.config import HuesV2Config
+        from hues_v2.moe import DeepSeekMoELayer, ROUTING_THRESHOLD
+
+        kwargs = dict(
+            d_model=32,
+            shared_d_ff=16,
+            n_experts=6,
+            expert_d_ff=16,
+            num_tags=8,
+            routing=ROUTING_THRESHOLD,
+            target_experts_per_token=1.5,
+            gate_k_max=4,
+        )
+        torch.manual_seed(0)
+        plain = DeepSeekMoELayer(difficulty_gate=False, **kwargs)
+        gated = DeepSeekMoELayer(difficulty_gate=True, difficulty_scale=2.0, **kwargs)
+        state = copy.deepcopy(plain.state_dict())
+        gated.load_state_dict(state, strict=False)
+        for layer in (plain, gated):
+            layer._needs_calibration = False
+
+        x = torch.randn(3, 20, 32)
+        tags = torch.rand(3, 20, 8)
+        out_p, counts_p, _ = plain(x, tag_prior=tags)
+        out_g, counts_g, _ = gated(x, tag_prior=tags)
+        # Zero init => tanh(0) == 0 => identical routing (float noise only from the multiply).
+        self.assertTrue(torch.allclose(out_p, out_g, atol=1e-6))
+        self.assertTrue(torch.equal(counts_p, counts_g))
+
+        gated.zero_grad(set_to_none=True)
+        out, _, _ = gated(x, tag_prior=tags)
+        (out * torch.randn_like(out)).sum().backward()
+        head_grad = gated.difficulty_proj[-1].weight.grad
+        self.assertIsNotNone(head_grad)
+        self.assertGreater(float(head_grad.abs().sum()), 0.0)
+
+        # A saturated head must actually change how many experts run for a token.
+        with torch.no_grad():
+            gated.difficulty_proj[-1].bias.fill_(1.5)
+            _, counts_more, _ = gated(x, tag_prior=tags)
+            ept_more = float(gated.last_experts_per_token)
+            gated.difficulty_proj[-1].bias.fill_(-1.5)
+            _, counts_fewer, _ = gated(x, tag_prior=tags)
+            ept_fewer = float(gated.last_experts_per_token)
+        self.assertGreater(ept_more, ept_fewer + 0.5)
+
+        # A checkpoint that predates the head must still load with the gate enabled.
+        cfg = HuesV2Config.tiny_debug()
+        cfg.moe_routing = "sigmoid_threshold"
+        cfg.moe_gate_difficulty = True
+        import tempfile
+        from pathlib import Path
+
+        from hues_v2 import HuesV2Model
+
+        torch.manual_seed(0)
+        model = HuesV2Model(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "diff.pt")
+            model.save_checkpoint(path)
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            for key in list(payload["model_state"]):
+                if ".difficulty_proj." in key:
+                    payload["model_state"].pop(key)
+            torch.save(payload, path)
+            loaded, _ = HuesV2Model.load_checkpoint(path)  # must not raise
+        self.assertIsNotNone(loaded.cortex.layers[0].moe.difficulty_proj)
+
     def test_router_lr_scale_moves_router_into_its_own_group(self):
         """The threshold router can be trained slower than the experts, without duplicate params."""
         import torch

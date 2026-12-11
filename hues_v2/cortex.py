@@ -127,6 +127,8 @@ class HuesV2CortexLayer(nn.Module):
             gate_bias_lr=cfg.moe_gate_bias_lr,
             straight_through_weights=cfg.moe_gate_st_weight,
             cover_floor=cfg.moe_gate_cover_floor,
+            difficulty_gate=cfg.moe_gate_difficulty,
+            difficulty_scale=cfg.moe_difficulty_scale,
         )
 
     def forward(

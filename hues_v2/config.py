@@ -69,6 +69,12 @@ class HuesV2Config:
     # Admit the best-scoring expert for tokens no threshold admits. Costs ~0.2 experts/token
     # and removes the ~25% of tokens that otherwise run with the shared expert only.
     moe_gate_cover_floor: bool = False
+    # Per-token difficulty head: `b_eff_e = b_e - scale * tanh(g(x_t))`. Raises the expert count
+    # on hard tokens ("консилиум") and lowers it on easy ones, while the `b_e` controller keeps
+    # the *average* budget at `moe_target_experts`. The head is zero-initialised, so a checkpoint
+    # trained without it routes exactly as before.
+    moe_gate_difficulty: bool = False
+    moe_difficulty_scale: float = 2.0
 
     # Conditional Memory (Engram)
     engram_layers: tuple[int, ...] = (2, 7)

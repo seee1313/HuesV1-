@@ -318,6 +318,8 @@ def cmd_train(args: argparse.Namespace) -> None:
     cfg.moe_gate_bias_lr = float(args.gate_bias_lr)
     cfg.moe_gate_st_weight = args.gate_weight_mode == "straight_through"
     cfg.moe_gate_cover_floor = bool(args.gate_cover_floor)
+    cfg.moe_gate_difficulty = bool(getattr(args, "gate_difficulty", False))
+    cfg.moe_difficulty_scale = float(getattr(args, "difficulty_scale", 2.0))
     if getattr(args, "loss_chunk", -1) is not None and args.loss_chunk >= 0:
         cfg.loss_chunk_tokens = int(args.loss_chunk)
     if args.no_engram_sparse:
@@ -872,6 +874,18 @@ def main(argv: list[str] | None = None) -> None:
         help="HuesV2.1 only: mixing weights over admitted experts. 'straight_through' (default) "
         "keeps the exact same forward as 'normalized' but lets the router learn from tokens "
         "with a single admitted expert; 'normalized' is the old saturating masked softmax",
+    )
+    p_train.add_argument(
+        "--gate-difficulty",
+        action="store_true",
+        help="HuesV2.1 only: learned per-token difficulty head shifts all thresholds "
+        "(more experts on hard tokens, fewer on easy ones); zero-init, so it starts neutral",
+    )
+    p_train.add_argument(
+        "--difficulty-scale",
+        type=float,
+        default=2.0,
+        help="HuesV2.1 only: how many logits the difficulty head may shift the thresholds by",
     )
     p_train.add_argument(
         "--gate-cover-floor",
