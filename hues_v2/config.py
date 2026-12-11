@@ -61,6 +61,20 @@ class HuesV2Config:
     # count; 0.3 tracks it (1.42 measured vs 1.5 requested); >=0.5 over-corrects. Separate
     # from `moe_bias_lr` so the top-k default stays bit-for-bit what HuesV2.0 shipped.
     moe_gate_bias_lr: float = 0.3
+    # Mixing weights over the admitted experts: forward is `softmax(z)` restricted to the
+    # admitted set (same numbers as before), backward treats the normaliser as a constant.
+    # Forward-identical, so it only changes what the router learns - plain masked softmax
+    # saturates at w=1 for single-expert tokens and teaches the router nothing there.
+    moe_gate_st_weight: bool = True
+    # Admit the best-scoring expert for tokens no threshold admits. Costs ~0.2 experts/token
+    # and removes the ~25% of tokens that otherwise run with the shared expert only.
+    moe_gate_cover_floor: bool = False
+    # Per-token difficulty head: `b_eff_e = b_e - scale * tanh(g(x_t))`. Raises the expert count
+    # on hard tokens ("консилиум") and lowers it on easy ones, while the `b_e` controller keeps
+    # the *average* budget at `moe_target_experts`. The head is zero-initialised, so a checkpoint
+    # trained without it routes exactly as before.
+    moe_gate_difficulty: bool = False
+    moe_difficulty_scale: float = 2.0
 
     # Conditional Memory (Engram)
     engram_layers: tuple[int, ...] = (2, 7)

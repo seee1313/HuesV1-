@@ -316,6 +316,10 @@ def cmd_train(args: argparse.Namespace) -> None:
     cfg.moe_target_experts = float(args.experts_per_token)
     cfg.moe_gate_k_max = int(args.gate_k_max)
     cfg.moe_gate_bias_lr = float(args.gate_bias_lr)
+    cfg.moe_gate_st_weight = args.gate_weight_mode == "straight_through"
+    cfg.moe_gate_cover_floor = bool(args.gate_cover_floor)
+    cfg.moe_gate_difficulty = bool(getattr(args, "gate_difficulty", False))
+    cfg.moe_difficulty_scale = float(getattr(args, "difficulty_scale", 2.0))
     if getattr(args, "loss_chunk", -1) is not None and args.loss_chunk >= 0:
         cfg.loss_chunk_tokens = int(args.loss_chunk)
     if args.no_engram_sparse:
@@ -413,6 +417,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         save_optimizer=bool(args.save_opt),
         val_fraction=float(getattr(args, "val_fraction", 0.1)),
         gate_warmup_steps=int(getattr(args, "gate_warmup_steps", 0)),
+        router_lr_scale=float(getattr(args, "router_lr_scale", 1.0)),
     )
     trainer = HuesV2Trainer(model, tcfg, pad_id=tok.pad_id)
 
@@ -861,6 +866,39 @@ def main(argv: list[str] | None = None) -> None:
         type=float,
         default=0.3,
         help="HuesV2.1 only: threshold controller gain (logit units per step, on the smoothed rate)",
+    )
+    p_train.add_argument(
+        "--gate-weight-mode",
+        choices=["straight_through", "normalized"],
+        default="straight_through",
+        help="HuesV2.1 only: mixing weights over admitted experts. 'straight_through' (default) "
+        "keeps the exact same forward as 'normalized' but lets the router learn from tokens "
+        "with a single admitted expert; 'normalized' is the old saturating masked softmax",
+    )
+    p_train.add_argument(
+        "--gate-difficulty",
+        action="store_true",
+        help="HuesV2.1 only: learned per-token difficulty head shifts all thresholds "
+        "(more experts on hard tokens, fewer on easy ones); zero-init, so it starts neutral",
+    )
+    p_train.add_argument(
+        "--difficulty-scale",
+        type=float,
+        default=2.0,
+        help="HuesV2.1 only: how many logits the difficulty head may shift the thresholds by",
+    )
+    p_train.add_argument(
+        "--gate-cover-floor",
+        action="store_true",
+        help="HuesV2.1 only: admit the best expert for tokens no threshold admits "
+        "(costs ~0.2 experts/token, gives those tokens a routed branch)",
+    )
+    p_train.add_argument(
+        "--router-lr-scale",
+        type=float,
+        default=1.0,
+        help="HuesV2.1 only: LR multiplier for the router/tag-prior projection. The admission "
+        "threshold makes ept a step function of router weights; <1 stabilises it",
     )
     p_train.add_argument(
         "--gate-warmup-steps",

@@ -102,6 +102,10 @@ class DeepSeekMoELayer(nn.Module):
         gate_k_max: int = 4,
         min_admit_rate: float = 0.02,
         gate_bias_lr: float | None = None,
+        straight_through_weights: bool = True,
+        cover_floor: bool = False,
+        difficulty_gate: bool = False,
+        difficulty_scale: float = 2.0,
     ) -> None:
         super().__init__()
         if routing not in ROUTING_MODES:
@@ -122,6 +126,32 @@ class DeepSeekMoELayer(nn.Module):
         self.target_experts_per_token = float(target_experts_per_token)
         self.gate_k_max = max(1, min(int(gate_k_max), n_experts))
         self.min_admit_rate = float(min_admit_rate)
+        # Forward-identical, backward-different weighting (see `_masked_softmax`). Masked
+        # softmax saturates at w=1 for a token with a single admitted expert, which kills the
+        # router gradient for ~40-70% of tokens; the straight-through form keeps the exact same
+        # forward value and restores that signal.
+        self.straight_through_weights = bool(straight_through_weights)
+        # Optional floor: a token no threshold admits still runs its best expert. Costs ~0.2
+        # extra experts per token, gives the ~25% uncovered tokens a routed branch at all.
+        self.cover_floor = bool(cover_floor)
+        # Per-token "консилиум": a small head g(x_t) in (-1, 1) shifts *every* expert's
+        # threshold for that token, `b_eff_e = b_e - difficulty_scale * g(x_t)`. A hard
+        # semantic node lowers the bar for the whole panel (more experts), an easy one raises
+        # it (0-1 experts). The head starts at exactly zero, so a fresh model routes exactly
+        # like the plain threshold router; the `b_e` controller still owns the average budget.
+        self.difficulty_gate = bool(difficulty_gate)
+        self.difficulty_scale = float(difficulty_scale)
+        self.difficulty_proj: nn.Module | None = None
+        if self.difficulty_gate:
+            d_hidden = max(8, d_model // 8)
+            self.difficulty_proj = nn.Sequential(
+                nn.Linear(d_model, d_hidden),
+                nn.SiLU(),
+                nn.Linear(d_hidden, 1),
+            )
+            # Zero init => tanh(0) == 0 => bit-identical to the router without the gate.
+            nn.init.zeros_(self.difficulty_proj[-1].weight)
+            nn.init.zeros_(self.difficulty_proj[-1].bias)
 
         self.shared_expert = SwiGLU(d_model, shared_d_ff)
         self.experts = nn.ModuleList(
@@ -171,7 +201,10 @@ class DeepSeekMoELayer(nn.Module):
         controller reacts to it automatically - an expert that never fires gets a lower
         `b_e`, so a genuinely under-served region of the input pulls its expert back in.
         """
-        s = torch.sigmoid(z - b)
+        return self._mask_from_scores(torch.sigmoid(z - b))
+
+    def _mask_from_scores(self, s: torch.Tensor) -> torch.Tensor:
+        """Threshold + `gate_k_max` bound + optional coverage floor, applied to `s = sigma(z-b)`."""
         admitted = s > 0.5
         k = min(self.gate_k_max, self.n_experts)
         if k < self.n_experts:
@@ -179,17 +212,42 @@ class DeepSeekMoELayer(nn.Module):
             bounded = torch.zeros_like(admitted)
             bounded.scatter_(1, keep, True)
             admitted = admitted & bounded
+        if self.cover_floor:
+            # "Фейсконтроль" without a floor leaves ~25% of tokens with no routed branch at all
+            # (shared expert only). The floor admits the single most confident expert for those
+            # tokens, so every token gets exactly the same treatment at train and decode time.
+            empty = ~admitted.any(dim=-1)
+            if bool(empty.any()):
+                best = s.argmax(dim=-1)
+                admitted = admitted.clone()
+                admitted[empty, best[empty]] = True
         return admitted
 
-    @staticmethod
-    def _masked_softmax(z: torch.Tensor, admitted: torch.Tensor) -> torch.Tensor:
-        """Softmax on admitted experts, returning zeros for rows with no admission."""
+    def _masked_softmax(self, z: torch.Tensor, admitted: torch.Tensor) -> torch.Tensor:
+        """Mixing weights over the admitted experts, normalised to sum to 1.
+
+        The forward value is exactly `softmax(z)` restricted to the admitted experts (so cache /
+        decode behaviour and every checkpoint stay identical). The *backward* is deliberately
+        straight-through: the normaliser is treated as a constant.
+
+        Why: plain masked softmax saturates for a token admitted by one expert - `w == 1`
+        everywhere, so `dL/dz == 0` for that token - and a token admitted by none contributes
+        nothing at all. Measured on the 2.1 router at target 1.5: 39% of tokens had exactly one
+        expert and 28% had none, i.e. two thirds of the data taught the router nothing, and the
+        router's total |grad| was 0.076 vs 0.129 for top-2. With the normaliser detached the same
+        forward value is produced from `u = softmax(z)` over *all* experts, so the rejected
+        experts still get gradient through the softmax denominator (they learn to stay rejected)
+        and a single admitted expert gets `1 - u_e` instead of 0.
+        """
         has_admission = admitted.any(dim=-1, keepdim=True)
-        z_masked = z.masked_fill(~admitted, float("-inf"))
-        # Softmax([-inf, ...]) is NaN for an uncovered token. Give those rows finite dummy
-        # logits for the softmax itself, then zero them out; they produce no routed pairs.
-        z_masked = torch.where(has_admission, z_masked, torch.zeros_like(z_masked))
-        probs = torch.softmax(z_masked, dim=-1)
+        dense = torch.softmax(z, dim=-1)
+        masked = dense.masked_fill(~admitted, 0.0)
+        denom = masked.sum(dim=-1, keepdim=True)
+        if self.straight_through_weights:
+            probs = masked / denom.clamp_min(1e-9).detach()
+        else:
+            probs = masked / denom.clamp_min(1e-9)
+        # Uncovered rows have denom == 0; they produce no routed pairs, so zero them out.
         return probs.masked_fill(~has_admission, 0.0)
 
     @torch.no_grad()
@@ -276,13 +334,26 @@ class DeepSeekMoELayer(nn.Module):
         prior_shift = self._tag_shift(tag_prior, bsz, seq_len, device)
         z = logits if prior_shift is None else logits + prior_shift
 
-        if self._needs_calibration:
+        # Optional per-token difficulty ("консилиум"): one scalar per token, bounded to (-1, 1)
+        # so the shift can never run away, and computed from that token alone so prefill and
+        # single-token decode agree. Zero-initialised, hence neutral on a fresh model.
+        difficulty: torch.Tensor | None = None
+        if self.difficulty_proj is not None:
+            difficulty = torch.tanh(self.difficulty_proj(x_flat)).to(z.dtype)
+
+        # Calibration is an initialisation step for *training*. A freshly loaded checkpoint
+        # carries its own fitted thresholds, and an eval/chat pass must never overwrite them
+        # with values re-fitted on one prompt batch (that made identical prompts route
+        # differently after every reload).
+        if self._needs_calibration and self.training:
             self.calibrate_thresholds(z.detach())
 
         if self.routing == ROUTING_TOPK:
             counts, tok_idx, exp_idx, weights = self._route_topk(z, logits, bias_override)
         else:
-            counts, tok_idx, exp_idx, weights = self._route_threshold(z, bias_override)
+            counts, tok_idx, exp_idx, weights = self._route_threshold(
+                z, bias_override, difficulty
+            )
 
         routed_out = self._run_experts(x_flat, tok_idx, exp_idx, weights)
 
@@ -346,7 +417,10 @@ class DeepSeekMoELayer(nn.Module):
         return counts, tok_idx, top_idx.reshape(-1), top_w.reshape(-1)
 
     def _route_threshold(
-        self, z: torch.Tensor, bias_override: torch.Tensor | None
+        self,
+        z: torch.Tensor,
+        bias_override: torch.Tensor | None,
+        difficulty: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """HuesV2.1: per-expert admission with a genuinely variable number of experts.
 
@@ -358,7 +432,13 @@ class DeepSeekMoELayer(nn.Module):
         """
         n_tokens = z.shape[0]
         b = (self.expert_gate_b if bias_override is None else bias_override).to(z.dtype)
-        admitted = self._admit(z, b.unsqueeze(0))
+        b_eff = b.unsqueeze(0)
+        if difficulty is not None:
+            # "Консилиум" on hard tokens: one shared shift lowers every expert's bar for this
+            # token, so the panel grows exactly where the model needs capacity.
+            b_eff = b_eff - self.difficulty_scale * difficulty
+        s = torch.sigmoid(z - b_eff)
+        admitted = self._mask_from_scores(s)
         self.last_token_coverage = admitted.any(dim=-1).float().mean().detach()
         self.last_experts_per_token = admitted.sum().float() / float(n_tokens)
 
@@ -366,6 +446,13 @@ class DeepSeekMoELayer(nn.Module):
         # `tag_prior_proj` through these weights; a rejected expert contributes nothing to
         # this token (its revival is the controller's job, not the gradient's).
         top_w = self._masked_softmax(z, admitted)
+        if difficulty is not None and self.difficulty_scale != 0.0:
+            # Straight-through on the admission score: forward the binary mask (sparse
+            # compute, exactly as before), backward `d/ds`. Without it the difficulty head
+            # receives no gradient at all, because `b_eff` deliberately does not enter the
+            # mixing weights.
+            st = admitted.to(z.dtype) + s - s.detach()
+            top_w = top_w * st
         sel_tok, sel_e = admitted.nonzero(as_tuple=True)
         weights = top_w[sel_tok, sel_e]
 

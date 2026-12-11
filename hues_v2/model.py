@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from .config import HuesV2Config
 from .cortex import CortexOutput, HuesV2Cortex, apply_decoding_penalties
-from .moe import NEW_ROUTER_BUFFERS, active_experts_per_token
+from .moe import NEW_ROUTER_BUFFERS, ROUTING_THRESHOLD, active_experts_per_token
 from .stem import HuesV2Brainstem, StemOutput
 from .tags import CORE_TAGS, format_top_tags
 from .titans import TitansState
@@ -742,7 +742,12 @@ class HuesV2Model(nn.Module):
         mine = model.state_dict()
         missing = [k for k in mine if k not in state]
         unexpected = [k for k in state if k not in mine]
-        bad_missing = [k for k in missing if not k.endswith(NEW_ROUTER_BUFFERS)]
+        # `difficulty_proj` is an optional HuesV2.1 head, zero-initialised: a checkpoint that
+        # predates it must still load (the head then stays neutral instead of breaking routing).
+        optional_prefixes = tuple(NEW_ROUTER_BUFFERS) + (".difficulty_proj.",)
+        bad_missing = [
+            k for k in missing if not any(k.endswith(p) or p in k for p in optional_prefixes)
+        ]
         if bad_missing or unexpected:
             raise RuntimeError(
                 "checkpoint does not match the model: "
@@ -751,4 +756,11 @@ class HuesV2Model(nn.Module):
         model.load_state_dict(state, strict=False)
         if missing:
             print(f"[ckpt] {len(missing)} new router buffer(s) initialised from config")
+        # The threshold router's `b_e` in the checkpoint was fitted by the training run. The
+        # constructor arms calibration (`_needs_calibration`), and that flag is not part of the
+        # state dict, so without this a loaded 2.1 checkpoint would silently re-calibrate its
+        # thresholds on the first chat/eval batch and route like a different model.
+        if cfg.moe_routing == ROUTING_THRESHOLD:
+            for layer in model.cortex.layers:
+                layer.moe._needs_calibration = False
         return model, payload.get("extra_meta", {})

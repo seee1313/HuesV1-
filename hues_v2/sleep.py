@@ -465,6 +465,10 @@ class SleepConsolidator:
                         continue
 
                     self.optimizer.zero_grad()
+                    # Open the deferred routing window: without it the replay steps asked the
+                    # cortex to accumulate counts that no window was collecting, so sleep never
+                    # touched the load-balancing bias either.
+                    self.model.cortex.begin_bias_window()
                     out = self.model(
                         padded[:, :-1],
                         targets=padded[:, 1:],
@@ -481,6 +485,7 @@ class SleepConsolidator:
                         max_norm=1.0,
                     )
                     self.optimizer.step()
+                    self.model.apply_pending_bias_update()
             finally:
                 if self.freeze_stem:
                     for name, p in self.model.named_parameters():
