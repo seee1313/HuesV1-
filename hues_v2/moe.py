@@ -55,6 +55,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .elastic import ExpertMap
 from .layers import SwiGLU
 
 # Admission modes.
@@ -117,7 +118,10 @@ class DeepSeekMoELayer(nn.Module):
             raise ValueError(f"routing must be one of {ROUTING_MODES}, got {routing!r}")
         self.d_model = d_model
         self.shared_d_ff = shared_d_ff
+        # n_experts counts logical router slots. Only the opt-in elastic
+        # experiment decouples these from len(experts), the physical FFNs.
         self.n_experts = n_experts
+        self.expert_map: ExpertMap | None = None
         self.expert_d_ff = expert_d_ff
         self.num_tags = num_tags
         self.top_k = top_k
@@ -384,6 +388,12 @@ class DeepSeekMoELayer(nn.Module):
                 z, bias_override, difficulty
             )
 
+        if self.expert_map is not None:
+            tok_idx, exp_idx, weights = self.expert_map(
+                x_flat, tok_idx, exp_idx, weights, len(self.experts)
+            )
+            # Keep counts in slot space for the router. Report physical work.
+            self.last_experts_per_token.fill_(tok_idx.numel() / n_tokens)
         routed_out = self._run_experts(x_flat, tok_idx, exp_idx, weights)
 
         self.last_n_tokens = n_tokens
@@ -532,7 +542,7 @@ class DeepSeekMoELayer(nn.Module):
         # One host round-trip per MoE layer (n_experts tiny ints) is unavoidable for the
         # dynamic expert loop; keep everything else on-device: no per-group casts, one cat.
         counts_list = torch.bincount(
-            exp_idx[order], minlength=self.n_experts
+            exp_idx[order], minlength=len(self.experts)
         ).tolist()
         x_blocks = torch.split(x_sorted, counts_list)
         w_blocks = torch.split(w_sorted, counts_list)
@@ -570,9 +580,7 @@ class DeepSeekMoELayer(nn.Module):
         `counts` must be summed over ALL micro-batches of the optimizer step, so the move is
         identical whether a step ran as one pass or as N accumulated ones.
         """
-        if self.routing == ROUTING_TOPP:
-            # Nucleus routing has no threshold to control: the count is read off the router.
-            return
+        # Top-P has no controller, but sleep still needs measured slot loads.
         counts = counts.float()
         total = counts.sum()
         if self.routing == ROUTING_THRESHOLD:
@@ -596,7 +604,7 @@ class DeepSeekMoELayer(nn.Module):
             self.expert_gate_b.clamp_(
                 sigmoid_b_for_rate(1.0 - 1e-3), sigmoid_b_for_rate(1e-3)
             )
-        else:
+        elif self.routing == ROUTING_TOPK:
             target = total / float(self.n_experts)
             # `counts` is already summed over every micro-batch of this optimizer step, so
             # the step is exactly one `bias_lr` move - no division by grad_accum.
@@ -620,6 +628,8 @@ class DeepSeekMoELayer(nn.Module):
         Adds 1 new expert initialized from SVD principal directions of residual errors
         (or orthogonal complement to existing router directions) without scrambling old experts.
         """
+        if self.expert_map is not None:
+            raise ValueError("Cannot grow logical slots inside a fixed-budget elastic layer")
         device = self.router.weight.device
         dtype = self.router.weight.dtype
         new_exp = SwiGLU(self.d_model, self.expert_d_ff).to(device=device, dtype=dtype)

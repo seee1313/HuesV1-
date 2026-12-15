@@ -1605,8 +1605,14 @@ class HuesV2ModelTests(unittest.TestCase):
         ept = float(layer.last_experts_per_token)
         self.assertGreaterEqual(ept, 1.0)
         self.assertLessEqual(ept, float(layer.gate_k_max))
-        # No controller/calibration state may leak into nucleus routing.
+        # Sleep observes actual Top-P load; neither routing controller moves.
+        load = layer.expert_load_ema.clone()
+        bias = layer.expert_bias.clone()
+        thresholds = layer.expert_gate_b.clone()
         self.assertIsNone(layer.update_load_balance_bias(counts))
+        self.assertTrue(torch.allclose(layer.expert_load_ema, 0.95 * load + 0.05 * counts / counts.sum()))
+        self.assertTrue(torch.equal(layer.expert_bias, bias))
+        self.assertTrue(torch.equal(layer.expert_gate_b, thresholds))
 
         # Per-token decision: rows routed alone must match the batch result.
         batch_out, _, _ = layer(x)

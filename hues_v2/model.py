@@ -8,7 +8,9 @@ import torch.nn.functional as F
 
 from .config import HuesV2Config
 from .cortex import CortexOutput, HuesV2Cortex, apply_decoding_penalties
-from .moe import NEW_ROUTER_BUFFERS, ROUTING_THRESHOLD, active_experts_per_token
+from .elastic import ExpertMap
+from .layers import SwiGLU
+from .moe import NEW_ROUTER_BUFFERS, ROUTING_THRESHOLD, ROUTING_TOPP, active_experts_per_token
 from .stem import HuesV2Brainstem, StemOutput
 from .tags import CORE_TAGS, format_top_tags
 from .titans import TitansState
@@ -702,6 +704,15 @@ class HuesV2Model(nn.Module):
             "model_state": self.state_dict(),
             "extra_meta": extra_meta or {},
         }
+        # Store physical bank sizes separately from the original Top-P slots.
+        # Non-elastic v2 checkpoints retain exactly their old format.
+        elastic_slots = {
+            i: layer.moe.n_experts
+            for i, layer in enumerate(self.cortex.layers)
+            if layer.moe.expert_map is not None
+        }
+        if elastic_slots:
+            payload["elastic_slots"] = elastic_slots
         tmp_path = path.with_suffix(path.suffix + ".tmp")
         torch.save(payload, tmp_path)
         os.replace(tmp_path, path)
@@ -732,10 +743,30 @@ class HuesV2Model(nn.Module):
         model = cls(cfg).to(map_location)
 
         experts_per_layer = payload.get("experts_per_layer", [])
+        elastic_slots = payload.get("elastic_slots", {})
+        if elastic_slots:
+            # Validate before growing any modules, including when a legacy
+            # sleep cycle increased the number of slots before the first edit.
+            if cfg.moe_routing != ROUTING_TOPP or len(experts_per_layer) != len(model.cortex.layers):
+                raise ValueError("Invalid elastic checkpoint configuration")
+            for idx, slots in elastic_slots.items():
+                router = payload["model_state"].get(f"cortex.layers.{idx}.moe.router.weight")
+                if router is None or router.shape[0] != slots or slots < cfg.cortex_n_experts:
+                    raise ValueError("Invalid elastic checkpoint slot count")
+                if not 1 <= experts_per_layer[idx] <= 2 * slots:
+                    raise ValueError("Invalid elastic checkpoint bank size")
+            if sum(experts_per_layer[i] for i in elastic_slots) != sum(elastic_slots.values()):
+                raise ValueError("Elastic checkpoint violates the fixed FFN budget")
         for idx, target_n in enumerate(experts_per_layer):
-            layer = model.cortex.layers[idx]
-            while len(layer.moe.experts) < int(target_n):
-                layer.moe.grow_expert_from_residual(None)
+            moe = model.cortex.layers[idx].moe
+            slots = int(elastic_slots.get(idx, target_n))
+            while moe.n_experts < slots:
+                moe.grow_expert_from_residual(None)
+            if idx in elastic_slots:
+                moe.expert_map = ExpertMap(slots, moe.d_model, moe.router.weight.device)
+                del moe.experts[target_n:]
+                while len(moe.experts) < target_n:
+                    moe.experts.append(SwiGLU(moe.d_model, moe.expert_d_ff).to(map_location))
 
         engram_overflow = payload.get("engram_overflow", {})
         for idx_key, ov_slots in engram_overflow.items():
@@ -764,6 +795,9 @@ class HuesV2Model(nn.Module):
                 f"missing={bad_missing[:5]} unexpected={unexpected[:5]}"
             )
         model.load_state_dict(state, strict=False)
+        for idx in elastic_slots:
+            moe = model.cortex.layers[idx].moe
+            moe.expert_map.validate(len(moe.experts))
         if missing:
             print(f"[ckpt] {len(missing)} new router buffer(s) initialised from config")
         # The threshold router's `b_e` in the checkpoint was fitted by the training run. The
