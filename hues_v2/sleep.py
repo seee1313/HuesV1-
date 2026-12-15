@@ -13,7 +13,9 @@ import torch
 import torch.nn.functional as F
 
 from .apollo import ApolloOptimizer, clip_grad_norm_safe
+from .elastic import propose_transfer
 from .model import HuesV2Model
+from .moe import ROUTING_TOPP
 from .titans import TitansState
 
 
@@ -267,6 +269,125 @@ def build_nested_param_groups(
     if fast_params:
         groups.append({"params": fast_params, "lr": base_lr})
     return groups
+
+
+@torch.no_grad()
+def run_elastic_phase(
+    model: HuesV2Model,
+    optimizer: torch.optim.Optimizer,
+    calibration: torch.Tensor,
+    validation: dict[str, torch.Tensor],
+    operation: str,
+    *,
+    tolerance: float = 0.005,
+    random_seed: int | None = None,
+) -> dict:
+    """Optional fixed-budget phase *after* replay, not part of ordinary chat.
+
+    Rows include the next-token targets. Supply independent padded validation
+    rows for each seen domain. This transaction does no optimizer step or
+    Titans update. It can therefore reject a topology without copying the
+    model, throwing away the preceding replay or resetting optimizer moments.
+    """
+    layers = [layer.moe for layer in model.cortex.layers]
+    if any(m.routing != ROUTING_TOPP for m in layers):
+        raise ValueError("Elastic transfers require top_p")
+    if model.cortex._pending_counts is not None:
+        raise ValueError("Finish the optimizer step before changing topology")
+    if not validation or not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("Need held-out domains and a finite non-negative tolerance")
+
+    def examples(rows: torch.Tensor) -> set[tuple[int, ...]]:
+        if rows.ndim != 2 or not len(rows):
+            raise ValueError("Expected nonempty batches of next-token examples")
+        # This catches accidental reuse (including different padding lengths).
+        # Splitting by source before tokenization is still the caller's job.
+        result = set()
+        for row in rows.tolist():
+            stop = row.index(0) if 0 in row else len(row)
+            if stop < 2 or any(row[stop:]):
+                raise ValueError("Expected right-padded next-token examples")
+            result.add(tuple(row[:stop]))
+        return result
+
+    trained = examples(calibration)
+    if any(trained.intersection(examples(rows)) for rows in validation.values()):
+        raise ValueError("Validation must be disjoint from calibration")
+
+    def scores() -> dict[str, float]:
+        result = {}
+        for name, rows in validation.items():
+            out = model(rows[:, :-1], targets=rows[:, 1:], update_moe_bias=False, compute_mtp=False)
+            result[name] = float(out["cortex_loss"])
+        return result
+
+    report = {"operation": operation, "accepted": False, "before": [len(m.experts) for m in layers]}
+    # Evaluation updates diagnostics even in eval mode. Restore them as well.
+    diagnostics = [
+        (
+            m.last_experts_per_token,
+            m.last_token_coverage,
+            m.last_n_tokens,
+            m.aux_entropy,
+            m.aux_difficulty_loss,
+        )
+        for m in layers
+    ]
+    original = {}
+    was_training = model.training
+    model.eval()
+    try:
+        candidate = propose_transfer(model, calibration, operation, random_seed)
+        if candidate is None:
+            return {**report, "reason": "insufficient traffic or available slots"}
+        report.update(candidate.details)
+        before = scores()
+        for idx, (bank, mapping) in candidate.edits.items():
+            mapping.validate(len(bank))
+            moe = layers[idx]
+            original[idx] = (moe.experts, moe.expert_map)
+            moe.experts, moe.expert_map = bank, mapping
+        after = scores()
+        if not all(math.isfinite(x) for x in (*before.values(), *after.values())):
+            return {**report, "reason": "non-finite validation loss"}
+        report.update(gate_before=before, gate_after=after)
+        if any(after[d] > before[d] + tolerance for d in validation):
+            return {**report, "reason": "validation veto"}
+
+        # Commit only now. Keep group membership and canonical model order
+        # for optimizer checkpoint reloads, including a frozen stem. Reset only
+        # the new FFN and the refitted down projection, never the whole model.
+        groups = optimizer.param_groups
+        owner = {p: i for i, group in enumerate(groups) for p in group["params"]}
+        for old, new in candidate.replacements.items():
+            if old not in owner or old.shape != new.shape:
+                raise ValueError("Expected optimized, equal-width routed experts")
+            owner[new] = owner.pop(old)
+        ordered = [[] for _ in groups]
+        for param in model.parameters():
+            if param in owner:
+                ordered[owner[param]].append(param)
+        if sum(map(len, ordered)) != len(owner):
+            raise ValueError("Optimizer does not match the proposed model")
+        for group, params in zip(groups, ordered, strict=True):
+            group["params"] = params
+        for old in candidate.replacements:
+            optimizer.state.pop(old, None)
+        report.update(accepted=True, after=[len(m.experts) for m in layers])
+        return report
+    finally:
+        if not report["accepted"]:
+            for idx, (bank, mapping) in original.items():
+                layers[idx].experts, layers[idx].expert_map = bank, mapping
+        for moe, stats in zip(layers, diagnostics, strict=True):
+            (
+                moe.last_experts_per_token,
+                moe.last_token_coverage,
+                moe.last_n_tokens,
+                moe.aux_entropy,
+                moe.aux_difficulty_loss,
+            ) = stats
+        model.train(was_training)
 
 
 class SleepConsolidator:
@@ -530,6 +651,7 @@ class SleepConsolidator:
         engram_added = 0
         if (
             allow_growth
+            and not any(layer.moe.expert_map is not None for layer in self.model.cortex.layers)
             and not rolled_back
             and scored_new
             and train_loss_after > self.growth_surprise_threshold
