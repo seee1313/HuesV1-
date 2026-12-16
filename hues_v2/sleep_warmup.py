@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from .baseline import BaselineGPT
 from .config import HuesV2Config
 from .layers import apply_rope
 from .model import HuesV2Model
@@ -48,17 +49,19 @@ def answer_mask(rows: torch.Tensor, tok: ByteBPETokenizer) -> torch.Tensor:
 
 
 @torch.no_grad()
-def prose_nll(model: HuesV2Model, rows: torch.Tensor) -> float:
+def prose_nll(model: HuesV2Model | BaselineGPT, rows: torch.Tensor) -> float:
     model.eval()
     total = 0.0
     for batch in rows.split(8):
-        logits = model(batch[:, :-1], update_moe_bias=False)["logits"]
-        total += float(F.cross_entropy(logits.flatten(0, 1), batch[:, 1:].flatten(), reduction="sum"))
+        logits = model(batch[:, :-1])["logits"]
+        total += float(
+            F.cross_entropy(logits.flatten(0, 1), batch[:, 1:].flatten(), reduction="sum")
+        )
     return total / (rows[:, 1:].numel())
 
 
 @torch.no_grad()
-def score_cards(model: HuesV2Model, tok: ByteBPETokenizer, cards: list[Card]):
+def score_cards(model: HuesV2Model | BaselineGPT, tok: ByteBPETokenizer, cards: list[Card]):
     """Score the entire answer, not next-token accuracy; group by length to exclude pad traffic.
 
     If *every* argmax on the gold path matches through EOS, greedy decoding
@@ -77,7 +80,7 @@ def score_cards(model: HuesV2Model, tok: ByteBPETokenizer, cards: list[Card]):
         for begin in range(0, len(group), 24):
             batch = group[begin : begin + 24]
             rows = torch.tensor([ids for _, ids in batch])
-            out = model(rows[:, :-1], update_moe_bias=False)
+            out = model(rows[:, :-1])
             logits = out["logits"]
             mask = answer_mask(rows, tok)
             gold = rows[:, 1:]
@@ -86,7 +89,8 @@ def score_cards(model: HuesV2Model, tok: ByteBPETokenizer, cards: list[Card]):
             correct = ((logits.argmax(-1) == gold) | ~mask).all(1).tolist()
             for (idx, _), ok in zip(batch, correct, strict=True):
                 matches[idx] = ok
-            loads = loads + torch.stack(out["expert_loads"])
+            if "expert_loads" in out:
+                loads = loads + torch.stack(out["expert_loads"])
     return {"correct": sum(matches), "n": len(cards), "answer_nll": loss / targets}, matches, loads
 
 
@@ -140,13 +144,109 @@ def evidence_positions(rows, tok, cities, reading):
     return [(torch.cat((values, marker), dim=1), locations), (marker, values[match].view(-1, 1))]
 
 
+def city_tokens(course, tok):
+    names = {c.city for c in course.reading}
+    city_ids = [tok.encode(" " + name) for name in sorted(names)]
+    if any(len(ids) != 1 for ids in city_ids):
+        raise ValueError("Expected one token per warm-up city")
+    return torch.tensor(city_ids).flatten()
+
+
+def warm_batches(course, tok, seed: int, refine: bool):
+    """Shared stream for all architectures. Only training rows go into the queues."""
+    rng = random.Random(seed + 1)
+    prose = prose_windows(course.prose["train"], tok)
+    pools = {
+        "prose": list(prose.unbind()),
+        "facts": [torch.tensor(c.ids(tok)) for c in course.facts],
+        "reading": [torch.tensor(c.ids(tok)) for c in course.reading],
+    }
+    indices = {name: [] for name in pools}
+
+    def next_rows(kind, count):
+        queue = indices[kind]
+        if len(queue) < count:
+            # In the optional refinement, balance both queries and both
+            # counterfactual assignments in the same training batch.
+            block = 4 if refine and kind == "reading" else 1
+            shuffled = list(range(0, len(pools[kind]), block))
+            rng.shuffle(shuffled)
+            queue.extend(i + j for i in shuffled for j in range(block))
+        rows = pad_sequence([pools[kind][i] for i in queue[:count]], batch_first=True)
+        del queue[:count]
+        return rows
+
+    def batches():
+        schedule = ("facts", "reading", "facts", "reading", "facts", "prose", "facts", "reading")
+        lesson = 0 if refine else -256
+        while True:
+            kind = "prose" if lesson < 0 else schedule[lesson % len(schedule)]
+            yield kind, next_rows(kind, 6 if kind == "prose" else 16)
+            lesson += 1
+
+    return {k: len(v) for k, v in pools.items()}, batches()
+
+
+def make_adamw(model):
+    # Same dense embedding gradients as Trainer's AdamW path. Checkpoint
+    # reload restores normal sparse Engram embeddings for sleeping APOLLO.
+    if isinstance(model, HuesV2Model):
+        _ensure_dense_embeddings_for_adamw(model)
+    router, rest = [], []
+    for name, param in model.named_parameters():
+        (router if ".moe.router." in name or ".moe.tag_prior_proj." in name else rest).append(param)
+    return torch.optim.AdamW(
+        [{"params": rest}, {"params": router}], lr=6e-4, betas=(0.9, 0.98), fused=True
+    )
+
+
+def warm_lr(local_step: int, refine: bool) -> float:
+    lesson = local_step if refine else local_step - 256
+    # Warm up, then taper over the supervised stage. A slower router
+    # avoids a large jump in admission at every gradient update.
+    decay = 0.2 + 0.8 * (1 + math.cos(math.pi * min(1, max(0, lesson) / 1800))) / 2
+    peak = 6e-4 if not refine else 3e-4
+    return peak * min(1, (local_step + 1) / 64) * decay
+
+
+def warm_loss(model, rows, tok, kind, step, cities=None):
+    """Optional prompt-only QK supervision, identical for Hues and the dense control."""
+    labels = rows[:, 1:]
+    hues = isinstance(model, HuesV2Model)
+    if hues:
+        tags = torch.zeros(len(rows), model.cfg.num_tags)
+        tags[:, TAG_TO_ID["#russian"]] = 1
+        if kind != "prose":
+            tags[:, [TAG_TO_ID["#question"], TAG_TO_ID["#dialogue"], TAG_TO_ID["#fact_recall"]]] = 1
+        model.cortex.begin_bias_window()
+    hints, captures = [], []
+    with ExitStack() as stack:
+        if cities is not None and kind != "prose":
+            hints = evidence_positions(rows, tok, cities, kind == "reading")
+            layers = model.cortex.layers if hues else model.layers
+            for idx in (0, 2):
+                stack.enter_context(
+                    layers[idx].attn.register_forward_pre_hook(
+                        lambda layer, args, stash=captures: stash.append((layer, args[0]))
+                    )
+                )
+        options = {"tag_targets": tags, "compute_mtp": step % 4 == 3} if hues else {}
+        out = model(rows[:, :-1], targets=labels, **options)
+    loss = out["loss"]
+    if kind != "prose":
+        mask = answer_mask(rows, tok)
+        loss = 0.5 * loss + F.cross_entropy(out["logits"][mask], labels[mask])
+    for (attention, x), (query, evidence) in zip(captures, hints, strict=True):
+        loss = loss + 0.1 * _attention_loss(attention, x, query, evidence)
+    return loss
+
+
 def warmup(
     directory: Path, output: Path, seed: int, threads: int, refine_from: Path | None = None
 ) -> None:
     torch.set_num_threads(threads)
     torch.manual_seed(seed)
     random.seed(seed)
-    rng = random.Random(seed + 1)
     course = make_course(directory)
     output.mkdir(parents=True, exist_ok=True)
     if (output / "warm.pt").exists():
@@ -172,7 +272,6 @@ def warmup(
         report = json.loads((refine_from / "warm.json").read_text(encoding="utf-8"))
         tok = ByteBPETokenizer.load(refine_from / "hues_v2_tokenizer.json")
         model, meta = HuesV2Model.load_checkpoint(refine_from / "warm.pt")
-        cfg = model.cfg
         check = report["history"][-1]
         if (
             check["step"] != meta["step"]
@@ -185,48 +284,14 @@ def warmup(
         last /= last.sum(1, keepdim=True)
         elapsed, totals = check["seconds"], Counter(check["targets"])
         report["refine"] = {"from": start_step, "seed": seed, "threads": threads}
-        names = {c.city for c in course.reading}
-        city_ids = [tok.encode(" " + name) for name in sorted(names)]
-        if any(len(ids) != 1 for ids in city_ids):
-            raise ValueError("Expected one token per warm-up city")
-        cities = torch.tensor(city_ids).flatten()
+    cities = city_tokens(course, tok) if refine_from is not None else None
     tok.save(output / "hues_v2_tokenizer.json")
-    prose = prose_windows(course.prose["train"], tok)
     dev = prose_windows(course.prose["dev"], tok)[:32]
-    pools = {
-        "prose": list(prose.unbind()),
-        "facts": [torch.tensor(c.ids(tok)) for c in course.facts],
-        "reading": [torch.tensor(c.ids(tok)) for c in course.reading],
-    }
-    indices = {name: [] for name in pools}
-
-    def next_rows(kind, count):
-        queue = indices[kind]
-        if len(queue) < count:
-            # In the optional refinement, balance both queries and both
-            # counterfactual assignments in the same training batch.
-            block = 4 if refine_from is not None and kind == "reading" else 1
-            shuffled = list(range(0, len(pools[kind]), block))
-            rng.shuffle(shuffled)
-            queue.extend(i + j for i in shuffled for j in range(block))
-        rows = pad_sequence([pools[kind][i] for i in queue[:count]], batch_first=True)
-        del queue[:count]
-        return rows
-
-    # Same dense embedding gradients as Trainer's AdamW path. Checkpoint
-    # reload restores normal sparse Engram embeddings for sleeping APOLLO.
-    _ensure_dense_embeddings_for_adamw(model)
-    router, rest = [], []
-    for name, param in model.named_parameters():
-        (router if ".moe.router." in name or ".moe.tag_prior_proj." in name else rest).append(param)
-    optimizer = torch.optim.AdamW(
-        [{"params": rest}, {"params": router}], lr=6e-4, betas=(0.9, 0.98), fused=True
-    )
+    report["train_examples"], batches = warm_batches(course, tok, seed, refine_from is not None)
+    optimizer = make_adamw(model)
     history = report["history"]
-    report["train_examples"] = {k: len(v) for k, v in pools.items()}
     print(json.dumps({k: v for k, v in report.items() if k != "history"}), flush=True)
     start = time.perf_counter()
-    schedule = ("facts", "reading", "facts", "reading", "facts", "prose", "facts", "reading")
     for step in range(start_step, start_step + pretrain + duration + 1):
         lesson = step - start_step - pretrain
         if step == 0 or (step > start_step and lesson >= 0 and lesson % interval == 0):
@@ -236,7 +301,9 @@ def warmup(
                 metrics[task], _, calls = score_cards(model, tok, cards)
                 counts = counts + calls
             dist = counts / counts.sum(-1, keepdim=True)
-            metrics["load_tv"] = None if last is None else float((dist - last).abs().sum(1).mean() / 2)
+            metrics["load_tv"] = (
+                None if last is None else float((dist - last).abs().sum(1).mean() / 2)
+            )
             metrics["load_counts"] = counts.int().tolist()
             metrics["seconds"] = elapsed + time.perf_counter() - start
             last = dist
@@ -250,41 +317,13 @@ def warmup(
                 )
             if lesson == duration or (step >= 1856 and report["ready"]):
                 break
-        kind = "prose" if lesson < 0 else schedule[lesson % len(schedule)]
-        rows = next_rows(kind, 6 if kind == "prose" else 16)
-        labels = rows[:, 1:]
-        totals[kind] += int((labels != 0).sum())
-        tags = torch.zeros(len(rows), cfg.num_tags)
-        tags[:, TAG_TO_ID["#russian"]] = 1
-        if kind != "prose":
-            tags[:, [TAG_TO_ID["#question"], TAG_TO_ID["#dialogue"], TAG_TO_ID["#fact_recall"]]] = 1
+        kind, rows = next(batches)
+        totals[kind] += int((rows[:, 1:] != 0).sum())
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        # Warm up, then taper over the supervised stage. A slower router
-        # avoids a large jump in admission at every gradient update.
-        decay = 0.2 + 0.8 * (1 + math.cos(math.pi * min(1, max(0, lesson) / 1800))) / 2
-        peak = 6e-4 if refine_from is None else 3e-4
-        lr = peak * min(1, (step - start_step + 1) / 64) * decay
+        lr = warm_lr(step - start_step, refine_from is not None)
         optimizer.param_groups[0]["lr"], optimizer.param_groups[1]["lr"] = lr, lr / 4
-        model.cortex.begin_bias_window()
-        hints, captures = [], []
-        with ExitStack() as stack:
-            if refine_from is not None and kind != "prose":
-                hints = evidence_positions(rows, tok, cities, kind == "reading")
-                for idx in (0, 2):
-                    attn = model.cortex.layers[idx].attn
-                    stack.enter_context(
-                        attn.register_forward_pre_hook(
-                            lambda layer, args, stash=captures: stash.append((layer, args[0]))
-                        )
-                    )
-            out = model(rows[:, :-1], targets=labels, tag_targets=tags, compute_mtp=step % 4 == 3)
-        loss = out["loss"]
-        if kind != "prose":
-            mask = answer_mask(rows, tok)
-            loss = 0.5 * loss + F.cross_entropy(out["logits"][mask], labels[mask])
-        for (attention, x), (query, evidence) in zip(captures, hints, strict=True):
-            loss = loss + 0.1 * _attention_loss(attention, x, query, evidence)
+        loss = warm_loss(model, rows, tok, kind, step, cities)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite warm loss at {step}")
         loss.backward()

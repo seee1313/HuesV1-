@@ -12,3 +12,7 @@ venv/
 
 # Local tokenizer / dataset artefacts produced by prepare-dataset
 hues_v2_tokenizer.json
+
+# Compact experiment copies and full local transcripts (never commit weights)
+artifacts/*.pt.gz
+artifacts/*.jsonl.xz
